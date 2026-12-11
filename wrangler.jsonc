@@ -1,0 +1,18 @@
+{
+  "name": "memo-v2",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "memo2.siyan.dpdns.org",
+      "custom_domain": true
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "MEMO_KV",
+      "id": "7598867d41e64e0493d7ebcfb1659256"
+    }
+  ]
+}
