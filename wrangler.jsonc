@@ -7,7 +7,7 @@
     "AUTH_USER": "admin"
   },
   "secrets": {
-    "required": ["MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD"]
+    "required": ["MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD"]
   },
   "routes": [
     {

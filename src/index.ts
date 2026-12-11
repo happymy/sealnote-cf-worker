@@ -6,6 +6,7 @@ export interface Env {
   HIDDEN_PATH?: string; // 隐藏分类入口路径段，部署时生成，只存 secret，不入库
   AUTH_USER?: string; // 登录账号（vars）
   AUTH_PASSWORD?: string; // 登录密码（secret）
+  HIDDEN_PASSWORD?: string; // 隐藏分类密码（secret），参与隐藏分类加密
 }
 
 // KV 单值上限 25 MiB（官方文档）。分片是为了存储更长的文档：
@@ -59,6 +60,23 @@ async function getAesKey(memoKey?: string): Promise<CryptoKey | null> {
   return aes;
 }
 
+// 隐藏分类密钥：HIDDEN_PASSWORD 经 PBKDF2-SHA256 派生（固定 salt，isolate 内缓存）
+let hiddenCached: { pw: string; aes: CryptoKey } | null = null;
+async function getHiddenKey(pw?: string): Promise<CryptoKey | null> {
+  if (!pw) return null;
+  if (hiddenCached && hiddenCached.pw === pw) return hiddenCached.aes;
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+  const aes = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: new TextEncoder().encode("memo-hidden-v1"), iterations: 100_000, hash: "SHA-256" },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+  hiddenCached = { pw, aes };
+  return aes;
+}
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
 
@@ -91,15 +109,17 @@ async function saveMemo(
   kv: KVNamespace,
   id: string,
   body: { title?: string; content?: string; category?: string; hidden?: boolean },
-  aesKey: CryptoKey | null,
+  keys: { normal: CryptoKey | null; hidden: CryptoKey | null },
 ): Promise<MemoMeta> {
   const old = await readMeta(kv, id);
   const now = new Date().toISOString();
+  const hidden = body.hidden ?? old?.hidden ?? false;
+  const aesKey = hidden ? keys.hidden : keys.normal;
   const meta: MemoMeta = {
     id,
     title: body.title ?? old?.title ?? "",
     category: body.category ?? old?.category ?? "",
-    hidden: body.hidden ?? old?.hidden ?? false,
+    hidden,
     createdAt: old?.createdAt ?? now,
     updatedAt: now,
     encrypted: !!aesKey,
@@ -116,9 +136,10 @@ async function saveMemo(
   return meta;
 }
 
-async function readMemo(kv: KVNamespace, id: string, aesKey: CryptoKey | null): Promise<Record<string, unknown> | null> {
+async function readMemo(kv: KVNamespace, id: string, keys: { normal: CryptoKey | null; hidden: CryptoKey | null }): Promise<Record<string, unknown> | null> {
   const meta = await readMeta(kv, id);
   if (!meta) return null;
+  const aesKey = meta.hidden ? keys.hidden : keys.normal;
   if (meta.encrypted && !aesKey) return { ...meta, content: null, needKey: true };
   const parts = await Promise.all(
     Array.from({ length: meta.chunks }, (_, n) => kv.get(chunkKey(id, n), "arrayBuffer")),
@@ -196,13 +217,14 @@ export default {
 
     if (!(await checkAuth(request, kv))) return json({ error: "未登录" }, 401);
 
-    const aesKey = await getAesKey(env.MEMO_KEY);
+    const keys = { normal: await getAesKey(env.MEMO_KEY), hidden: await getHiddenKey(env.HIDDEN_PASSWORD) };
 
     if (path === "/api/memos") {
       if (request.method === "GET") {
         const hidden = url.searchParams.get("hidden") === "1";
-        if (hidden && request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH) {
-          return json({ error: "Forbidden" }, 403);
+        if (hidden) {
+          if (request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH) return json({ error: "Forbidden" }, 403);
+          if (request.headers.get("X-Hidden-Password") !== env.HIDDEN_PASSWORD) return json({ error: "隐藏分类密码错误" }, 403);
         }
         return json(await listMemos(kv, hidden));
       }
@@ -210,7 +232,7 @@ export default {
         const body = await request.json<{ title?: string; content?: string; category?: string; hidden?: boolean }>().catch(() => null);
         if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
         const id = crypto.randomUUID();
-        return json(await saveMemo(kv, id, body, aesKey), 201);
+        return json(await saveMemo(kv, id, body, keys), 201);
       }
       return json({ error: "Method Not Allowed" }, 405);
     }
@@ -220,7 +242,7 @@ export default {
       const id = decodeURIComponent(m[1]);
 
       if (request.method === "GET") {
-        const memo = await readMemo(kv, id, aesKey);
+        const memo = await readMemo(kv, id, keys);
         return memo ? json(memo) : json({ error: "Not Found" }, 404);
       }
       if (request.method === "PUT") {
@@ -228,7 +250,7 @@ export default {
         if (!old) return json({ error: "Not Found" }, 404);
         const body = await request.json<{ title?: string; content?: string; category?: string; hidden?: boolean }>().catch(() => null);
         if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
-        return json(await saveMemo(kv, id, body, aesKey));
+        return json(await saveMemo(kv, id, body, keys));
       }
       if (request.method === "DELETE") {
         const ok = await deleteMemo(kv, id);

@@ -3,6 +3,7 @@
 // - MEMO_KEY：32 字节 AES-256 密钥（base64url），加密用，不入库
 // - HIDDEN_PATH：随机路径段，隐藏分类入口，不入库
 // - AUTH_PASSWORD：登录密码（账号 = wrangler.jsonc vars.AUTH_USER）
+// - HIDDEN_PASSWORD：隐藏分类密码，参与隐藏分类加密
 // 已存在的值不覆盖。
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { execSync } from "node:child_process";
@@ -33,13 +34,18 @@ if (!env.AUTH_PASSWORD) {
   changed = true;
   console.log("已生成 AUTH_PASSWORD（见 .env，账号见 wrangler.jsonc vars.AUTH_USER）");
 }
+if (!env.HIDDEN_PASSWORD) {
+  env.HIDDEN_PASSWORD = randomBytes(9).toString("base64url");
+  changed = true;
+  console.log("已生成 HIDDEN_PASSWORD（见 .env）");
+}
 
 if (changed) {
   writeFileSync(envPath, Object.entries(env).map(([k, v]) => `${k}="${v}"`).join("\n") + "\n");
   console.log("已写入 " + envPath);
 }
 
-for (const name of ["MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD"]) {
+for (const name of ["MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD"]) {
   console.log("推送 secret " + name + " …");
   execSync(`npx wrangler secret put ${name}`, { input: env[name] + "\n", stdio: ["pipe", "inherit", "inherit"] });
 }

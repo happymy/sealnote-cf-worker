@@ -17,7 +17,7 @@ Workers KV（绑定 MEMO_KV，分片存储）
 
 - 无数据库、无第三方运行时依赖，只有 `wrangler`（devDependency）。
 - 单 Worker 同时提供 API 和静态页面（`GET /` 返回内置 HTML）。
-- 机密变量：`MEMO_KEY`（加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径）、`AUTH_PASSWORD`（登录密码），均部署时生成、存 secret、**不入库**。账号 `AUTH_USER` 存 vars。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
+- 机密变量：`MEMO_KEY`（普通条目加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径）、`AUTH_PASSWORD`（登录密码）、`HIDDEN_PASSWORD`（隐藏分类密码，参与加密），均部署时生成、存 secret、**不入库**。账号 `AUTH_USER` 存 vars。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
 - 鉴权：单用户。登录后发随机 token，session 存 KV（`session:{token}`，30 天），请求带 `Authorization: Bearer <token>`；未登录 401。
 
 ### KV 分片存储布局
@@ -36,19 +36,23 @@ Workers KV（绑定 MEMO_KV，分片存储）
 
 ### 加密方案（部署时生成密钥）
 
-- 密钥 `MEMO_KEY`：**部署时生成**（`scripts/setup.mjs` 产出 32 字节 base64url），存 Cloudflare secret / 本地 `.env`。
-- 所有备忘录正文用 AES-GCM-256 加密，每条随机 IV；meta 只存 IV，**密钥不入库**。
-- 未配置 `MEMO_KEY` 时退化为明文（meta.encrypted=false），读取返回 `needKey: true`。
-- 密钥缓存于 Worker isolate（importKey 一次）。
+- 普通条目：密钥 `MEMO_KEY`（部署时生成，secret/.env，32 字节 base64url），AES-GCM-256，每条随机 IV。
+- 隐藏分类条目：密钥由 `HIDDEN_PASSWORD`（secret）经 PBKDF2-SHA256 派生，同样 AES-GCM-256。
+- meta 只存 IV，**密钥/密码均不入库**。
+- 未配置密钥时退化为明文（meta.encrypted=false），读取返回 `needKey: true`。
+- 密钥缓存于 Worker isolate（importKey/派生一次）。
 - ⚠️ 局限：Worker 端解密意味着服务端能看到明文（非零知识）。升级为 E2E 见 §4 P2。
-- 换密钥 = 换一把锁：旧密文需带旧密钥重存（暂未做密钥轮换工具，见 §4 P4）。
+- 换密钥 = 换一把锁：旧密文需带旧密钥重存（暂未做密钥轮换工具，P4 已决定不做）。
 
 ### 分类与隐藏分类
 
 - meta 含 `category`（自定义文本，列表页可按分类过滤）与 `hidden`（布尔）。
 - **隐藏分类只能从部署时生成的路径进入**：`/<HIDDEN_PATH>`（路径存 secret，不入库）。该路径渲染隐藏模式 UI（服务端注入 `HIDDEN=true`）。
-- API：`GET /api/memos?hidden=1` 需带 `X-Memo-Path: <HIDDEN_PATH>` 头，否则 403；普通列表只返回 `hidden=false` 的条目。
-- 隐藏模式下新建/更新的条目自动 `hidden=true`。
+- **进入隐藏分类还需单独密码** `HIDDEN_PASSWORD`（secret，参与加密，不入库）：
+  - UI 先弹密码卡（sessionStorage 记住当次会话），密码经 `X-Hidden-Password` 头随请求发送；
+  - API：`GET /api/memos?hidden=1` 需同时带 `X-Memo-Path: <HIDDEN_PATH>` 与 `X-Hidden-Password: <HIDDEN_PASSWORD>`，任一不符 403；
+  - **隐藏分类内容用 HIDDEN_PASSWORD 派生密钥加密**（PBKDF2-SHA256 100k，固定 salt，isolate 内缓存）；普通分类内容用 `MEMO_KEY`。解密时按 meta.hidden 选择密钥。
+  - 隐藏模式下新建/更新的条目自动 `hidden=true`（即用隐藏密钥加密）。
 
 ### Markdown 渲染
 

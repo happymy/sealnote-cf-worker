@@ -37,6 +37,7 @@ export const UI_HTML = `<!doctype html>
   .meta { font-size:12px; color:var(--muted); }
   .empty { padding:24px; color:var(--muted); text-align:center; }
   #login { display:flex; align-items:center; justify-content:center; min-height:70vh; }
+  #hiddenPw { display:flex; align-items:center; justify-content:center; min-height:70vh; }
   .login-card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:24px; width:320px; display:flex; flex-direction:column; gap:10px; }
   .login-card h2 { margin:0 0 6px; font-size:18px; }
   .login-card input { width:100%; background:transparent; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px; font-size:14px; }
@@ -50,6 +51,15 @@ export const UI_HTML = `<!doctype html>
     <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password" />
     <button class="btn primary" id="loginBtn">登录</button>
     <div class="meta" id="loginErr"></div>
+  </div>
+</div>
+
+<div id="hiddenPw" style="display:none">
+  <div class="login-card">
+    <h2>隐藏分类</h2>
+    <input id="hiddenPwInput" type="password" placeholder="隐藏分类密码" autocomplete="current-password" />
+    <button class="btn primary" id="hiddenPwBtn">进入</button>
+    <div class="meta" id="hiddenPwErr"></div>
   </div>
 </div>
 
@@ -85,6 +95,7 @@ var allMetas = [];
 var previewing = false;
 var libsLoaded = false;
 var token = localStorage.getItem("memoToken") || "";
+var hiddenPw = sessionStorage.getItem("memoHiddenPw") || "";
 
 function $(id) { return document.getElementById(id); }
 function setStatus(msg) { $("status").textContent = msg; }
@@ -98,11 +109,20 @@ if (HIDDEN) {
 
 function showLogin() {
   $("login").style.display = "flex";
+  $("hiddenPw").style.display = "none";
+  $("hdr").style.display = "none";
+  $("wrap").style.display = "none";
+}
+function showHiddenPw() {
+  $("login").style.display = "none";
+  $("hiddenPw").style.display = "flex";
   $("hdr").style.display = "none";
   $("wrap").style.display = "none";
 }
 function showApp() {
   $("login").style.display = "none";
+  $("hiddenPw").style.display = "none";
+  if (HIDDEN && !hiddenPw) { showHiddenPw(); return; }
   $("hdr").style.display = "";
   $("wrap").style.display = "";
   loadList();
@@ -125,7 +145,7 @@ async function doLogin() {
 function listUrl() { return HIDDEN ? "/api/memos?hidden=1" : "/api/memos"; }
 function listHeaders() {
   var h = { "Content-Type": "application/json" };
-  if (HIDDEN) h["X-Memo-Path"] = HIDDEN_PATH;
+  if (HIDDEN) { h["X-Memo-Path"] = HIDDEN_PATH; h["X-Hidden-Password"] = hiddenPw; }
   return h;
 }
 
@@ -190,6 +210,13 @@ async function loadList() {
     renderList();
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
+    if (HIDDEN && e.status === 403) {
+      hiddenPw = "";
+      sessionStorage.removeItem("memoHiddenPw");
+      $("hiddenPwErr").textContent = e.message;
+      showHiddenPw();
+      return;
+    }
     setStatus("加载失败：" + e.message);
   }
 }
@@ -306,6 +333,12 @@ function newMemo() {
 
 $("loginBtn").onclick = doLogin;
 $("loginPass").addEventListener("keydown", function (e) { if (e.key === "Enter") doLogin(); });
+$("hiddenPwBtn").onclick = function () {
+  hiddenPw = $("hiddenPwInput").value;
+  sessionStorage.setItem("memoHiddenPw", hiddenPw);
+  showApp();
+};
+$("hiddenPwInput").addEventListener("keydown", function (e) { if (e.key === "Enter") $("hiddenPwBtn").click(); });
 $("newBtn").onclick = newMemo;
 $("saveBtn").onclick = save;
 $("delBtn").onclick = remove;
