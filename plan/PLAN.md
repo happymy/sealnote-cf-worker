@@ -17,7 +17,8 @@ Workers KV（绑定 MEMO_KV，分片存储）
 
 - 无数据库、无第三方运行时依赖，只有 `wrangler`（devDependency）。
 - 单 Worker 同时提供 API 和静态页面（`GET /` 返回内置 HTML）。
-- 机密变量：`MEMO_KEY`（加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径），均部署时生成、存 secret、**不入库**。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
+- 机密变量：`MEMO_KEY`（加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径）、`AUTH_PASSWORD`（登录密码），均部署时生成、存 secret、**不入库**。账号 `AUTH_USER` 存 vars。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
+- 鉴权：单用户。登录后发随机 token，session 存 KV（`session:{token}`，30 天），请求带 `Authorization: Bearer <token>`；未登录 401。
 
 ### KV 分片存储布局
 
@@ -58,6 +59,7 @@ Workers KV（绑定 MEMO_KV，分片存储）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/api/login` | 登录 `{user, password}` → `{token, expiresAt}`（唯一免鉴权接口） |
 | GET | `/api/memos` | 列表（非隐藏，元数据，按 updatedAt 倒序） |
 | GET | `/api/memos?hidden=1` | 隐藏分类列表，需 `X-Memo-Path` 头 |
 | POST | `/api/memos` | 新建，body `{title?, content, category?, hidden?}` → 201 + meta |
@@ -82,7 +84,7 @@ npm run deploy           # 部署到 Cloudflare
   - workers.dev：https://memo-v2.xzb2022.workers.dev（本机直连被 DNS 污染，需代理或其他网络）
 - `.env` 存本地开发变量（gitignore）；线上 secret 已推送。
 
-**无 API 鉴权**——拿到 Worker URL 即可读写（隐藏分类另有路径门槛），公开使用前必须加鉴权（§4 P1）。
+鉴权已实现（单用户登录 + Bearer token）。隐藏分类另有路径门槛（`X-Memo-Path` 头）。
 
 ## 2. 参考的开源项目（2026-12-11 社区调研）
 
@@ -104,7 +106,7 @@ npm run deploy           # 部署到 Cloudflare
 - **KV 免费档**：10 万读/天、1000 写（不同键）/天、同键 1 写/秒、1000 次操作/调用。个人备忘录够用；列表接口是 N+1 读（每条 meta 一次读），条目多了要加索引键（§4 P1）。
 - **KV 最终一致性**：`kv.list` 可能短暂滞后于 `put`（新建后立即刷新列表可能看不到）。缓解：写后本地直接用返回的 meta 更新 UI（已如此实现）。
 - **MEMO_KEY 丢失 = 数据全锁死**：密钥只在 secret/.env，无恢复码（P4 可加）。换密钥需重存全部条目（尚无轮换工具，P4）。
-- **无 API 鉴权**：公网裸奔，P1 必须解决。隐藏分类路径只是「 obscurity 门槛」，知道 URL 即可进。
+- **无 API 鉴权** → 已解决（单用户登录）。但密码比对为明文全等比较、token 存 KV，够用即可。
 - **服务端加密非零知识**：Worker 运行时可见明文。
 - **Markdown CDN 依赖**：marked/DOMPurify 走 jsDelivr（回退 jsdmirror）；加载失败时预览降级为 `<pre>` 纯文本。
 - **PUT 整体覆盖**：无并发合并，多设备同时编辑后写覆盖先写。
@@ -113,7 +115,7 @@ npm run deploy           # 部署到 Cloudflare
 
 ### P1 — 上线前必须有
 
-- [ ] **鉴权**：最简方案 `MEMO_TOKEN` secret + `Authorization: Bearer`（参考 memory-note）；或 Cloudflare Access（零代码，参考 noteflare）。多用户则升级为账号体系（参考 cfmemos：注册/登录/session 存 KV）。
+- [x] **鉴权**：已实现（单用户）。账号 `AUTH_USER` 存 vars（wrangler.jsonc，默认 admin），密码 `AUTH_PASSWORD` 存 secret；`POST /api/login` 校验后发随机 token，session 存 KV（`session:{token}`，30 天过期 + expirationTtl），后续请求带 `Authorization: Bearer <token>`，未登录一律 401。参考 memory-note 的 token 模式。
 - [ ] **列表索引键**：维护 `index:memos` 有序索引（或按日期分桶键），避免 N+1 读。
 - [x] **HTTPS/自定义域**：已绑定自定义域名（2026-12-11）。
 
@@ -133,20 +135,24 @@ npm run deploy           # 部署到 Cloudflare
 - [ ] **回收站**：删除先入 `trash:{id}`，30 天自动清理（Cron），可恢复（参考 cf-edge-notes）。
 - [ ] **多标签 / 置顶 / 收藏**：已实现单分类（category）+ 隐藏分类；后续升级为多标签、置顶、收藏。
 - [ ] **版本历史**：保留最近 N 个版本键 `memo:{id}/v:{ts}`（参考 protected-text：10 个版本）。
-- [ ] **附件/图片**：R2 存二进制，KV 只存引用（参考 souvenp/memos-worker、cf-edge-notes）。
+- ~~**附件/图片（R2）**~~：**不做**（用户决定）。
 - [ ] **导出/导入**：单条导出 Markdown、全量导出 JSON/Markdown（参考 noteflare、inkstone）。
 - [ ] **备份**：WebDAV 手动/定时备份，Cron 服务端执行（参考 cf-edge-notes、inkstone）。
 - [ ] **PWA / 离线**：manifest + service worker，IndexedDB 离线缓存（参考 inkstone）。
 - [ ] **自动保存**：编辑停顿 2s 自动 PUT（参考 linaut/Cloudflare-notepad）。
 - [ ] **多设备同步与冲突**：updatedAt 乐观锁，冲突时提示合并。
 
-### P4 — 可选
+### P4 — 可选（整体不做，用户决定）
 
-- [ ] **密钥轮换工具**：带旧密钥解密 → 新密钥重存全部条目。
-- [ ] 恢复码（参考 noteflare 的 recovery code → 包裹 DEK）。
-- [ ] 多用户/多 vault（不同密钥隔离仓库，参考 cf-edge-notes）。
-- [ ] AI 摘要/语义搜索（Workers AI，参考 inkstone）。
-- [ ] REST API 文档（OpenAPI）与 API key。
+- ~~密钥轮换工具~~、~~恢复码~~、~~多用户/多 vault~~、~~AI 摘要/语义搜索~~、~~OpenAPI/API key~~。
+
+## 5. 容量（一条备忘录能存多少字）
+
+- 理论上**无上限**：KV 键数无限，分片可持续增长。
+- 实际约束：
+  - Worker 内存约 128 MiB，读写时整篇重组 → **单篇建议 ≤ 100 MB**；
+  - 免费档每次调用 1000 次 KV 操作 → 单次写入最多约 1000 片 ≈ 1 GiB；
+  - 换算：中文（UTF-8 3 字节/字）100 MB ≈ 3000 多万字；英文 ASCII ≈ 1 亿字符。
 
 ## 5. 文件结构
 

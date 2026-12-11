@@ -4,6 +4,8 @@ export interface Env {
   MEMO_KV: KVNamespace;
   MEMO_KEY?: string; // base64url 32 字节 AES-256 密钥，部署时生成，只存 secret，不入库
   HIDDEN_PATH?: string; // 隐藏分类入口路径段，部署时生成，只存 secret，不入库
+  AUTH_USER?: string; // 登录账号（vars）
+  AUTH_PASSWORD?: string; // 登录密码（secret）
 }
 
 // KV 单值上限 25 MiB（官方文档）。分片是为了存储更长的文档：
@@ -59,6 +61,16 @@ async function getAesKey(memoKey?: string): Promise<CryptoKey | null> {
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+
+const SESSION_TTL_MS = 30 * 24 * 3600 * 1000; // 30 天
+const sessionKey = (token: string) => `session:${token}`;
+
+async function checkAuth(request: Request, kv: KVNamespace): Promise<boolean> {
+  const auth = request.headers.get("Authorization");
+  if (!auth || !auth.startsWith("Bearer ")) return false;
+  const session = await kv.get(sessionKey(auth.slice(7)), "json") as { expiresAt?: string } | null;
+  return !!session && new Date(session.expiresAt as string).getTime() > Date.now();
+}
 
 async function readMeta(kv: KVNamespace, id: string): Promise<MemoMeta | null> {
   return kv.get(metaKey(id), "json") as Promise<MemoMeta | null>;
@@ -168,6 +180,22 @@ export default {
     if (!path.startsWith("/api/")) return json({ error: "Not Found" }, 404);
 
     const kv = env.MEMO_KV;
+
+    if (path === "/api/login" && request.method === "POST") {
+      const body = await request.json<{ user?: string; password?: string }>().catch(() => null);
+      if (!body || body.user !== env.AUTH_USER || body.password !== env.AUTH_PASSWORD) {
+        return json({ error: "账号或密码错误" }, 401);
+      }
+      const token = crypto.randomUUID() + crypto.randomUUID();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+      await kv.put(sessionKey(token), JSON.stringify({ expiresAt }), {
+        expirationTtl: Math.floor(SESSION_TTL_MS / 1000),
+      });
+      return json({ token, expiresAt });
+    }
+
+    if (!(await checkAuth(request, kv))) return json({ error: "未登录" }, 401);
+
     const aesKey = await getAesKey(env.MEMO_KEY);
 
     if (path === "/api/memos") {

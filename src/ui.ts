@@ -36,17 +36,31 @@ export const UI_HTML = `<!doctype html>
   button.btn.danger { color:#dc2626; border-color:#dc2626; }
   .meta { font-size:12px; color:var(--muted); }
   .empty { padding:24px; color:var(--muted); text-align:center; }
+  #login { display:flex; align-items:center; justify-content:center; min-height:70vh; }
+  .login-card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:24px; width:320px; display:flex; flex-direction:column; gap:10px; }
+  .login-card h2 { margin:0 0 6px; font-size:18px; }
+  .login-card input { width:100%; background:transparent; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px; font-size:14px; }
 </style>
 </head>
 <body>
-<header>
+<div id="login" style="display:none">
+  <div class="login-card">
+    <h2>备忘录登录</h2>
+    <input id="loginUser" placeholder="账号" autocomplete="username" />
+    <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password" />
+    <button class="btn primary" id="loginBtn">登录</button>
+    <div class="meta" id="loginErr"></div>
+  </div>
+</div>
+
+<header id="hdr" style="display:none">
   <h1 id="appTitle">备忘录</h1>
   <button class="btn" id="newBtn">＋ 新建</button>
   <select id="catFilter" style="display:none"></select>
   <span class="meta" id="status" style="margin-left:auto"></span>
 </header>
 
-<div class="wrap">
+<div class="wrap" id="wrap" style="display:none">
   <div class="list" id="list"><div class="empty">加载中…</div></div>
   <div class="editor">
     <input id="title" placeholder="标题" />
@@ -70,6 +84,7 @@ var currentId = null;
 var allMetas = [];
 var previewing = false;
 var libsLoaded = false;
+var token = localStorage.getItem("memoToken") || "";
 
 function $(id) { return document.getElementById(id); }
 function setStatus(msg) { $("status").textContent = msg; }
@@ -81,6 +96,32 @@ if (HIDDEN) {
   document.title = "备忘录（隐藏）";
 }
 
+function showLogin() {
+  $("login").style.display = "flex";
+  $("hdr").style.display = "none";
+  $("wrap").style.display = "none";
+}
+function showApp() {
+  $("login").style.display = "none";
+  $("hdr").style.display = "";
+  $("wrap").style.display = "";
+  loadList();
+}
+
+async function doLogin() {
+  try {
+    var res = await api("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user: $("loginUser").value, password: $("loginPass").value }),
+    });
+    token = res.token;
+    localStorage.setItem("memoToken", token);
+    $("loginErr").textContent = "";
+    showApp();
+  } catch (e) { $("loginErr").textContent = e.message; }
+}
+
 function listUrl() { return HIDDEN ? "/api/memos?hidden=1" : "/api/memos"; }
 function listHeaders() {
   var h = { "Content-Type": "application/json" };
@@ -89,10 +130,13 @@ function listHeaders() {
 }
 
 async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({}, opts.headers);
+  if (token) opts.headers["Authorization"] = "Bearer " + token;
   var res = await fetch(path, opts);
   var data = null;
   try { data = await res.json(); } catch (e) {}
-  if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || ("HTTP " + res.status)), { status: res.status });
   return data;
 }
 
@@ -144,7 +188,10 @@ async function loadList() {
     allMetas = await api(listUrl(), { headers: listHeaders() });
     rebuildCatFilter();
     renderList();
-  } catch (e) { setStatus("加载失败：" + e.message); }
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    setStatus("加载失败：" + e.message);
+  }
 }
 
 function showEditor() {
@@ -170,7 +217,10 @@ async function openMemo(id) {
     showEditor();
     setStatus("");
     renderList();
-  } catch (e) { setStatus("打开失败：" + e.message); }
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    setStatus("打开失败：" + e.message);
+  }
 }
 
 function loadScript(url, cb) {
@@ -225,7 +275,10 @@ async function save() {
     $("info").textContent = "已保存 · " + fmt(meta.updatedAt);
     setStatus("已保存");
     loadList();
-  } catch (e) { setStatus("保存失败：" + e.message); }
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    setStatus("保存失败：" + e.message);
+  }
 }
 
 async function remove() {
@@ -236,7 +289,10 @@ async function remove() {
     newMemo();
     setStatus("已删除");
     loadList();
-  } catch (e) { setStatus("删除失败：" + e.message); }
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    setStatus("删除失败：" + e.message);
+  }
 }
 
 function newMemo() {
@@ -248,6 +304,8 @@ function newMemo() {
   renderList();
 }
 
+$("loginBtn").onclick = doLogin;
+$("loginPass").addEventListener("keydown", function (e) { if (e.key === "Enter") doLogin(); });
 $("newBtn").onclick = newMemo;
 $("saveBtn").onclick = save;
 $("delBtn").onclick = remove;
@@ -256,7 +314,7 @@ $("content").addEventListener("keydown", function (e) {
   if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); }
 });
 
-loadList();
+if (token) showApp(); else showLogin();
 </script>
 </body>
 </html>`;
