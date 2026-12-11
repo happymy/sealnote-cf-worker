@@ -702,18 +702,15 @@ $("previewBtn").onclick = function () {
   });
 };
 
-/* ---------- 分享弹窗 ---------- */
-function shareLinkFor(tokenStr, enc) {
+/* ---------- 分享弹窗（单次密钥：#k 只解这一条，不暴露仓库主密钥） ---------- */
+function shareLinkFor(tokenStr, rawKey) {
   var link = location.origin + "/s/" + tokenStr;
-  if (enc === "e2e") {
-    var rawKey = sessionStorage.getItem(HIDDEN ? "memoHiddenKeyRaw" : "memoNormalKey");
-    if (rawKey) link += "#k=" + rawKey;
-  }
+  if (rawKey) link += "#k=" + rawKey;
   return link;
 }
-function showShareResult(tokenStr, expiresAt, enc) {
+function showShareResult(tokenStr, expiresAt, rawKey) {
   $("shareResult").style.display = "flex";
-  $("shareLink").value = shareLinkFor(tokenStr, enc);
+  $("shareLink").value = shareLinkFor(tokenStr, rawKey);
   $("shareExp").textContent = "有效期至 " + new Date(expiresAt).toLocaleString();
   $("shareRevoke").style.display = "";
 }
@@ -721,20 +718,35 @@ $("shareBtn").onclick = function () {
   if (!currentId) { toast("先保存再分享", "info"); return; }
   $("shareErr").textContent = "";
   var shared = currentMeta && currentMeta.share && new Date(currentMeta.share.expiresAt).getTime() > Date.now();
-  if (shared) showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, currentMeta.enc);
-  else { $("shareResult").style.display = "none"; $("shareRevoke").style.display = "none"; }
+  if (shared) {
+    var k = sessionStorage.getItem("shareKey:" + currentMeta.share.token);
+    showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, k || "");
+    if (!k) $("shareErr").textContent = "本机没有该链接的密钥（在别的设备生成），点「生成链接」重新生成";
+  } else {
+    $("shareResult").style.display = "none";
+    $("shareRevoke").style.display = "none";
+  }
   $("shareModal").style.display = "flex";
 };
 $("shareClose").onclick = function () { $("shareModal").style.display = "none"; };
 $("shareModal").addEventListener("click", function (e) { if (e.target === $("shareModal")) $("shareModal").style.display = "none"; });
 $("shareCreate").onclick = async function () {
   try {
-    var res = await api("/api/memos/" + encodeURIComponent(currentId) + "/share", {
-      method: "POST", headers: listHeaders(), body: JSON.stringify({ ttlDays: Number($("ttlDays").value) || 7 }),
-    });
+    var active = currentMeta && currentMeta.share && new Date(currentMeta.share.expiresAt).getTime() > Date.now();
+    var haveKey = active && sessionStorage.getItem("shareKey:" + currentMeta.share.token);
+    if (active && haveKey) {
+      showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, sessionStorage.getItem("shareKey:" + currentMeta.share.token));
+      return;
+    }
+    // 随机一次性密钥重新加密当前内容作为快照；服务端只见这份密文
+    var rawKey = bytesToB64url(crypto.getRandomValues(new Uint8Array(32)));
+    var k = await crypto.subtle.importKey("raw", b64urlToBytes(rawKey), { name: "AES-GCM" }, false, ["encrypt"]);
+    var body = { ttlDays: Number($("ttlDays").value) || 7, content: await encryptContent($("content").value, k), enc: "e2e" };
+    var res = await api("/api/memos/" + encodeURIComponent(currentId) + "/share", { method: "POST", headers: listHeaders(), body: JSON.stringify(body) });
+    sessionStorage.setItem("shareKey:" + res.token, rawKey);
     currentMeta.share = { token: res.token, expiresAt: res.expiresAt };
-    showShareResult(res.token, res.expiresAt, currentMeta.enc);
-    try { await navigator.clipboard.writeText($("shareLink").value); toast("链接已复制", "success"); }
+    showShareResult(res.token, res.expiresAt, rawKey);
+    try { await navigator.clipboard.writeText($("shareLink").value); toast("链接已复制（单次密钥，仅解此条）", "success"); }
     catch (e) { toast("链接已生成", "info"); }
   } catch (e) { $("shareErr").textContent = e.message; }
 };

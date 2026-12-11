@@ -99,6 +99,24 @@ type Keys = { normal: CryptoKey | null; hidden: CryptoKey | null };
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
 
+// 常量时间字符串比较（防时序侧信道；长度泄漏可接受）
+function safeEqual(a?: string | null, b?: string | null): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Type": "text/html; charset=utf-8",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdn.jsdmirror.com https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
+};
+
+const htmlResponse = (body: string) => new Response(body, { headers: SECURITY_HEADERS });
+
 async function readMeta(kv: KVNamespace, id: string): Promise<MemoMeta | null> {
   return kv.get(metaKey(id), "json") as Promise<MemoMeta | null>;
 }
@@ -145,16 +163,18 @@ async function getIndexOrRebuild(kv: KVNamespace): Promise<MemoMeta[]> {
   return metas;
 }
 
+async function deleteShareKeys(kv: KVNamespace, token: string): Promise<void> {
+  const sm = (await kv.get(shareMetaKey(token), "json")) as { chunks?: number } | null;
+  await kv.delete(shareMetaKey(token));
+  for (let n = 0; n < (sm?.chunks ?? 0); n++) await kv.delete(shareChunkKey(token, n));
+}
+
 async function deleteMemoKeys(kv: KVNamespace, meta: MemoMeta): Promise<void> {
   await kv.delete(metaKey(meta.id));
   await Promise.all(Array.from({ length: meta.chunks }, (_, n) => kv.delete(chunkKey(meta.id, n))));
   await kv.delete(prevKey(meta.id));
   await kv.delete(prevMetaKey(meta.id));
-  if (meta.share) {
-    await kv.delete(shareMetaKey(meta.share.token));
-    const sm = (await kv.get(shareMetaKey(meta.share.token), "json")) as { chunks?: number } | null;
-    for (let n = 0; n < (sm?.chunks ?? 0); n++) await kv.delete(shareChunkKey(meta.share.token, n));
-  }
+  if (meta.share) await deleteShareKeys(kv, meta.share.token);
 }
 
 async function saveMemo(
@@ -306,9 +326,7 @@ function renderUi(env: Env, hidden: boolean): Response {
   const inject = hidden
     ? `const HIDDEN=true;const HIDDEN_PATH=${JSON.stringify(env.HIDDEN_PATH)};`
     : "const HIDDEN=false;const HIDDEN_PATH='';";
-  return new Response(UI_HTML.replace("/*__MODE__*/", inject), {
-    headers: { "Content-Type": "text/html; charset=utf-8" },
-  });
+  return htmlResponse(UI_HTML.replace("/*__MODE__*/", inject));
 }
 
 async function checkAuth(request: Request, kv: KVNamespace): Promise<string | null> {
@@ -343,18 +361,24 @@ export default {
     if (path === "/sw.js") return new Response(SW_JS, { headers: { "Content-Type": "text/javascript" } });
     if (path === "/icon.svg") return new Response(ICON_SVG, { headers: { "Content-Type": "image/svg+xml" } });
     const sharePath = path.match(/^\/s\/([^/]+)$/);
-    if (sharePath) return new Response(SHARE_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    if (sharePath) return htmlResponse(SHARE_HTML);
     const hiddenEntry = !!env.HIDDEN_PATH && path === "/" + env.HIDDEN_PATH;
     if (path === "/" || hiddenEntry) return renderUi(env, hiddenEntry);
 
     if (!path.startsWith("/api/")) return json({ error: "Not Found" }, 404);
 
-    // 登录（免鉴权）
+    // 登录（免鉴权）；同 IP 5 分钟内最多 10 次失败尝试
     if (path === "/api/login" && request.method === "POST") {
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      const rlKey = "rl:" + ip;
+      const attempts = Number((await kv.get(rlKey)) ?? 0);
+      if (attempts >= 10) return json({ error: "尝试过多，请 5 分钟后再试" }, 429);
       const body = await request.json<{ user?: string; password?: string }>().catch(() => null);
-      if (!body || body.user !== env.AUTH_USER || body.password !== env.AUTH_PASSWORD) {
+      if (!body || !safeEqual(body.user, env.AUTH_USER) || !safeEqual(body.password, env.AUTH_PASSWORD)) {
+        await kv.put(rlKey, String(attempts + 1), { expirationTtl: 300 });
         return json({ error: "账号或密码错误" }, 401);
       }
+      await kv.delete(rlKey);
       const token = crypto.randomUUID() + crypto.randomUUID();
       const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
       await kv.put(sessionKey(token), JSON.stringify({ expiresAt }), {
@@ -406,7 +430,7 @@ export default {
         const hidden = url.searchParams.get("hidden") === "1";
         if (hidden) {
           if (request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH) return json({ error: "Forbidden" }, 403);
-          if (request.headers.get("X-Hidden-Password") !== env.HIDDEN_PASSWORD) {
+          if (!safeEqual(request.headers.get("X-Hidden-Password"), env.HIDDEN_PASSWORD)) {
             return json({ error: "隐藏分类密码错误" }, 403);
           }
         }
@@ -543,24 +567,41 @@ export default {
       }
 
       if (sub === "share") {
+        const old = await readMeta(kv, id);
+        if (!old) return json({ error: "Not Found" }, 404);
+
         if (request.method === "POST") {
-          const old = await readMeta(kv, id);
-          if (!old) return json({ error: "Not Found" }, 404);
-          if (old.share && new Date(old.share.expiresAt).getTime() > Date.now()) {
-            return json({ token: old.share.token, expiresAt: old.share.expiresAt, path: "/s/" + old.share.token });
+          const body = await request
+            .json<{ ttlDays?: number; content?: string; enc?: Enc; regenerate?: boolean }>()
+            .catch(() => ({} as Record<string, never>));
+          const active = !!old.share && new Date(old.share.expiresAt).getTime() > Date.now();
+          if (active && body.regenerate !== true) {
+            return json({ token: old.share!.token, expiresAt: old.share!.expiresAt, path: "/s/" + old.share!.token });
           }
-          const ttlDays = Math.min(Math.max(Number((await request.json().catch(() => ({})))?.ttlDays) || 7, 1), 365);
+          if (old.share) await deleteShareKeys(kv, old.share.token);
+          const ttlDays = Math.min(Math.max(Number(body.ttlDays) || 7, 1), 365);
           const token = crypto.randomUUID();
-          const bytes = await assembleBytes(kv, `memo:${id}`, old.chunks);
-          const chunks = await writeChunks(kv, `share:${token}`, bytes, 0);
+          // 单次分享密钥：客户端用随机密钥重新加密明文上传（e2e 快照），#k 只解这一条
+          const useClientE2e = typeof body.content === "string" && body.enc === "e2e";
+          let chunks: number;
+          let enc: Enc | undefined = old.enc;
+          let iv = old.iv;
+          if (useClientE2e) {
+            chunks = await writeChunks(kv, `share:${token}`, unb64(body.content as string), 0);
+            enc = "e2e";
+            iv = undefined;
+          } else {
+            const bytes = await assembleBytes(kv, `memo:${id}`, old.chunks);
+            chunks = await writeChunks(kv, `share:${token}`, bytes, 0);
+          }
           const expiresAt = new Date(Date.now() + ttlDays * 24 * 3600 * 1000).toISOString();
           await kv.put(
             shareMetaKey(token),
             JSON.stringify({
               title: old.title,
               category: old.category,
-              enc: old.enc,
-              iv: old.iv,
+              enc,
+              iv,
               hidden: old.hidden,
               createdAt: new Date().toISOString(),
               expiresAt,
@@ -574,11 +615,8 @@ export default {
           return json({ token, expiresAt, path: "/s/" + token });
         }
         if (request.method === "DELETE") {
-          const old = await readMeta(kv, id);
-          if (!old || !old.share) return json({ error: "Not Found" }, 404);
-          const sm = (await kv.get(shareMetaKey(old.share.token), "json")) as { chunks?: number } | null;
-          await kv.delete(shareMetaKey(old.share.token));
-          for (let n = 0; n < (sm?.chunks ?? 0); n++) await kv.delete(shareChunkKey(old.share.token, n));
+          if (!old.share) return json({ error: "Not Found" }, 404);
+          await deleteShareKeys(kv, old.share.token);
           delete old.share;
           await kv.put(metaKey(id), JSON.stringify(old));
           await upsertIndex(kv, old);
