@@ -58,7 +58,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 
 ### 功能清单
 
-- **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮** + **关闭页面即注销**（pagehide → sendBeacon 删 session；token/密钥只存 sessionStorage）。
+- **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **关闭标签页即注销**（token/密钥只存 sessionStorage，关页自动失效；刷新不丢会话——pagehide 对刷新也触发，故不用它删 session）。
 - **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。
 - **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，jsDelivr → jsdmirror 回退）；分享页同样渲染。
 - **分享**：编辑器内分享按钮（可选天数，默认 7）→ 快照复制密文分片到 share:{token}；免登录只读页 `/s/{token}`；E2E 分享链接带 `#k=<raw key>` fragment（零知识）；可撤销；过期自动失效（410）。

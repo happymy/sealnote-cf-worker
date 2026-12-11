@@ -172,9 +172,9 @@ async function saveMemo(
   const aesKey = hidden ? keys.hidden : keys.normal;
   const tags = Array.isArray(body.tags) ? (body.tags as unknown[]).filter((t) => typeof t === "string") : old?.tags ?? [];
 
-  // 更新时快照旧版本（单版 prev，超过 PREV_MAX_BYTES 跳过）
+  // 更新且提供了新内容时才快照旧版本（单版 prev，超过 PREV_MAX_BYTES 跳过）
   let prevWritten = false;
-  if (old && old.chunks > 0) {
+  if (body.content !== undefined && old && old.chunks > 0) {
     const parts = await Promise.all(
       Array.from({ length: old.chunks }, (_, n) => kv.get(chunkKey(id, n), "arrayBuffer")),
     );
