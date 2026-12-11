@@ -59,8 +59,8 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 ### 功能清单
 
 - **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **关闭标签页即注销**（token/密钥只存 sessionStorage，关页自动失效；刷新不丢会话——pagehide 对刷新也触发，故不用它删 session）。
-- **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。
-- **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，jsDelivr → jsdmirror 回退）；分享页同样渲染。
+- **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。**门槛覆盖隐藏条目的全部操作**：列表、读、改、删、恢复、彻底删除、版本回滚、分享，以及回收站（`/api/trash?hidden=1`）；反向也拦——把普通条目 `PUT` 成 `hidden:true` 同样要隐藏头，防止普通登录越界。
+- **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，**由 Worker 自托管 `/vendor/*`**，无第三方 CDN；加载失败退化为纯文本）；分享页同样渲染。
 - **分享（单次密钥）**：编辑器内分享按钮（可选天数，默认 7）→ 客户端生成**随机一次性密钥**重新加密当前内容上传为快照（服务端只见这份密文）；免登录只读页 `/s/{token}`；链接带 `#k=<一次性密钥>` fragment——**泄露也只解这一条，不暴露仓库主密钥**；密钥存 sessionStorage（`shareKey:{token}`），换设备可重新生成；可撤销；过期自动失效（410）。非 e2e 旧格式仍走服务端复制+解密。
 - **回收站**：删除进回收站（30 天懒清理），可恢复/彻底删除。
 - **版本历史**：更新时快照上一版（单版 prev），「恢复上一版」一键回退。
@@ -79,8 +79,8 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | POST | `/api/logout` | 头或 body token | 删 session（sendBeacon 用） |
 | GET | `/api/memos` | ✅ | 列表（隐藏模式需 X-Memo-Path + X-Hidden-Password） |
 | POST | `/api/memos` | ✅ | 新建 `{title?,content,category?,tags?,hidden?,pinned?,favorite?,enc?}` |
-| GET/PUT/DELETE | `/api/memos/:id` | ✅ | 读 / 整体更新（baseUpdatedAt 乐观锁，409 冲突）/ 软删除进回收站 |
-| GET | `/api/trash` | ✅ | 回收站列表 |
+| GET/PUT/DELETE | `/api/memos/:id` | ✅ | 读 / 整体更新（baseUpdatedAt 乐观锁，409 冲突）/ 软删除进回收站；隐藏条目需隐藏头 |
+| GET | `/api/trash` | ✅ | 回收站列表（`?hidden=1` 需隐藏头，按分类分组） |
 | POST | `/api/memos/:id/restore` | ✅ | 从回收站恢复 |
 | DELETE | `/api/memos/:id/permanent` | ✅ | 彻底删除 |
 | POST | `/api/memos/:id/restore-prev` | ✅ | 恢复上一版 |
@@ -94,11 +94,11 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 
 ### 安全基线（2026-12-11 审计）
 
-- HTML 响应带 `Content-Security-Policy`（脚本仅 self + jsDelivr/jsdmirror，connect-src self）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`。
+- HTML 响应带 `Content-Security-Policy`（脚本仅 self + Cloudflare Insights，**无第三方 CDN**；connect-src 仅 Insights）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、API 响应 `Cache-Control: no-store`。
 - 密码/隐藏密码比较为常量时间（防时序侧信道）。
 - 登录限流（见上）；session token 为双 UUID（≈244 bit 熵）。
 - URL fragment（#k 密钥）不进 HTTP 请求 → 服务端/Cloudflare 日志不见密钥；浏览器 Referer 默认不带 fragment。
-- 渲染路径：列表/toast 用 textContent；Markdown 经 marked + DOMPurify（两 CDN 都失败时降级 marked 原始 HTML——已知小缺口）。
+- 渲染路径：列表/toast 用 textContent；Markdown 经 marked + DOMPurify（自托管，加载失败只渲染纯文本——无未消毒 HTML 缺口）。
 
 ### 部署步骤
 
