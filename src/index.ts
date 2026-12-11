@@ -1,4 +1,6 @@
 import { UI_HTML, SHARE_HTML, SW_JS, MANIFEST_JSON, ICON_SVG } from "./ui";
+import MARKED_JS from "./vendor/marked.txt";
+import PURIFY_JS from "./vendor/purify.txt";
 
 export interface Env {
   MEMO_KV: KVNamespace;
@@ -97,7 +99,20 @@ async function getHiddenKey(pw?: string): Promise<CryptoKey | null> {
 type Keys = { normal: CryptoKey | null; hidden: CryptoKey | null };
 
 const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+  });
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// 隐藏分类的二次门槛：路径段 + 密码（均为 secret）。仅针对 hidden 条目生效。
+function hiddenDenied(request: Request, env: Env): boolean {
+  return (
+    request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH ||
+    !safeEqual(request.headers.get("X-Hidden-Password"), env.HIDDEN_PASSWORD)
+  );
+}
 
 // 常量时间字符串比较（防时序侧信道；长度泄漏可接受）
 function safeEqual(a?: string | null, b?: string | null): boolean {
@@ -112,7 +127,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdn.jsdmirror.com https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
 };
 
 const htmlResponse = (body: string) => new Response(body, { headers: SECURITY_HEADERS });
@@ -317,9 +332,11 @@ async function listMemos(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> 
   return shown;
 }
 
-async function listTrash(kv: KVNamespace): Promise<MemoMeta[]> {
-  const idx = await readIndex(kv) ?? [];
-  return idx.filter((m) => m.deletedAt).sort((a, b) => (b.deletedAt as string).localeCompare(a.deletedAt as string));
+async function listTrash(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> {
+  const idx = (await readIndex(kv)) ?? [];
+  return idx
+    .filter((m) => m.deletedAt && m.hidden === hidden)
+    .sort((a, b) => (b.deletedAt as string).localeCompare(a.deletedAt as string));
 }
 
 function renderUi(env: Env, hidden: boolean): Response {
@@ -360,6 +377,12 @@ export default {
     }
     if (path === "/sw.js") return new Response(SW_JS, { headers: { "Content-Type": "text/javascript" } });
     if (path === "/icon.svg") return new Response(ICON_SVG, { headers: { "Content-Type": "image/svg+xml" } });
+    // 自托管 Markdown 依赖：不请求第三方 CDN
+    if (path === "/vendor/marked.js" || path === "/vendor/purify.js") {
+      return new Response(path.endsWith("marked.js") ? MARKED_JS : PURIFY_JS, {
+        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=2592000" },
+      });
+    }
     const sharePath = path.match(/^\/s\/([^/]+)$/);
     if (sharePath) return htmlResponse(SHARE_HTML);
     const hiddenEntry = !!env.HIDDEN_PATH && path === "/" + env.HIDDEN_PATH;
@@ -387,14 +410,10 @@ export default {
       return json({ token, expiresAt });
     }
 
-    // 注销：Authorization 头或 body {token}（sendBeacon 用）
+    // 注销：需带 Authorization（未带也返回 ok，不泄露 token 是否存在）
     if (path === "/api/logout" && request.method === "POST") {
-      let token = checkAuthSync(request);
-      if (!token) {
-        const body = await request.json<{ token?: string }>().catch(() => null);
-        token = body?.token;
-      }
-      if (token) await kv.delete(sessionKey(token));
+      const auth = request.headers.get("Authorization");
+      if (auth && auth.startsWith("Bearer ")) await kv.delete(sessionKey(auth.slice(7)));
       return json({ ok: true });
     }
 
@@ -428,17 +447,13 @@ export default {
     if (path === "/api/memos") {
       if (request.method === "GET") {
         const hidden = url.searchParams.get("hidden") === "1";
-        if (hidden) {
-          if (request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH) return json({ error: "Forbidden" }, 403);
-          if (!safeEqual(request.headers.get("X-Hidden-Password"), env.HIDDEN_PASSWORD)) {
-            return json({ error: "隐藏分类密码错误" }, 403);
-          }
-        }
+        if (hidden && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
         return json(await listMemos(kv, hidden));
       }
       if (request.method === "POST") {
         const body = await request.json<Record<string, unknown>>().catch(() => null);
         if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
+        if (body.hidden === true && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
         const id = crypto.randomUUID();
         const { meta } = await saveMemo(kv, id, body, keys);
         return json(meta, 201);
@@ -446,7 +461,11 @@ export default {
       return json({ error: "Method Not Allowed" }, 405);
     }
 
-    if (path === "/api/trash" && request.method === "GET") return json(await listTrash(kv));
+    if (path === "/api/trash" && request.method === "GET") {
+      const hidden = url.searchParams.get("hidden") === "1";
+      if (hidden && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
+      return json(await listTrash(kv, hidden));
+    }
 
     if (path === "/api/backup" && request.method === "POST") {
       if (!env.WEBDAV_URL) return json({ error: "未配置 WEBDAV_URL" }, 400);
@@ -502,7 +521,12 @@ export default {
     const m = path.match(/^\/api\/memos\/([^/]+)(?:\/(permanent|restore|restore-prev|share))?$/);
     if (m) {
       const id = decodeURIComponent(m[1]);
+      if (!UUID_RE.test(id)) return json({ error: "Not Found" }, 404);
       const sub = m[2];
+
+      // 隐藏分类条目：读、改、删、分享一律要过路径 + 密码门槛（防普通登录越界）
+      const existing = await readMeta(kv, id);
+      if (existing?.hidden && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
 
       if (!sub) {
         if (request.method === "GET") {
@@ -514,6 +538,8 @@ export default {
           if (!old) return json({ error: "Not Found" }, 404);
           const body = await request.json<Record<string, unknown>>().catch(() => null);
           if (!body) return json({ error: "bad json" }, 400);
+          // 把条目挪进隐藏分类同样需要隐藏门槛（反向：从隐藏挪出已由上面的 existing 拦住）
+          if (body.hidden === true && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
           const { meta, conflict } = await saveMemo(kv, id, body, keys);
           if (conflict) return json({ error: "冲突：已在别处修改，请刷新", current: meta }, 409);
           return json(meta);
@@ -629,9 +655,3 @@ export default {
     return json({ error: "Not Found" }, 404);
   },
 };
-
-// sendBeacon 注销：无 Authorization 头时从 body 取 token（见 /api/logout）
-function checkAuthSync(request: Request): string | null {
-  const auth = request.headers.get("Authorization");
-  return auth && auth.startsWith("Bearer ") ? auth.slice(7) : null;
-}

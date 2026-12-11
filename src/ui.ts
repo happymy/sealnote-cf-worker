@@ -362,6 +362,8 @@ async function doLogin() {
 }
 
 async function doLogout() {
+  // 注销前尽量落盘，避免未保存内容随密钥一起被清掉
+  if (dirty()) await save(true);
   try { await api("/api/logout", { method: "POST" }); } catch (e) {}
   sessionStorage.clear();
   token = ""; normalKey = null; hiddenKey = null; currentId = null; currentMeta = null; baseline = null;
@@ -370,10 +372,14 @@ async function doLogout() {
 }
 
 /* ---------- API ---------- */
-function listUrl() { return trashView ? "/api/trash" : (HIDDEN ? "/api/memos?hidden=1" : "/api/memos"); }
+function listUrl() {
+  if (trashView) return HIDDEN ? "/api/trash?hidden=1" : "/api/trash";
+  return HIDDEN ? "/api/memos?hidden=1" : "/api/memos";
+}
 function listHeaders() {
   var h = { "Content-Type": "application/json" };
-  if (HIDDEN && !trashView) { h["X-Memo-Path"] = HIDDEN_PATH; h["X-Hidden-Password"] = sessionStorage.getItem("memoHiddenPwRaw") || ""; }
+  // 隐藏模式：所有请求都带路径+密码（服务端只对 hidden 条目校验）
+  if (HIDDEN) { h["X-Memo-Path"] = HIDDEN_PATH; h["X-Hidden-Password"] = sessionStorage.getItem("memoHiddenPwRaw") || ""; }
   return h;
 }
 async function api(path, opts) {
@@ -501,10 +507,16 @@ function metaDirty(s) {
   var b = baseline;
   return !b || s.title !== b.title || s.category !== b.category || s.tags !== b.tags || s.pinned !== b.pinned || s.favorite !== b.favorite;
 }
+function dirty() {
+  var s = snap();
+  return !!baseline && (s.content !== baseline.content || metaDirty(s));
+}
 
 async function openMemo(id) {
   try {
-    var memo = await api("/api/memos/" + encodeURIComponent(id));
+    // 切换条目前落盘未保存的改动；失败则留在原条目，避免丢内容
+    if ((currentId && currentId !== id) || dirty()) { if (!(await save(true))) return; }
+    var memo = await api("/api/memos/" + encodeURIComponent(id), { headers: listHeaders() });
     currentId = memo.id;
     currentMeta = memo;
     autosaveOff = false;
@@ -545,13 +557,13 @@ function parseTags(s) {
 }
 
 async function save(silent) {
-  if (saving) return;
+  if (saving) return false;
   var s = snap();
   var key = HIDDEN ? hiddenKey : normalKey;
   var contentChanged = !baseline || s.content !== baseline.content;
   if (currentId && !contentChanged && !metaDirty(s)) {
     if (!silent) toast("没有改动", "info");
-    return;
+    return true;
   }
   saving = true;
   setSaveState("保存中…");
@@ -582,6 +594,7 @@ async function save(silent) {
       document.body.classList.add("editing");
     }
     loadList();
+    return true;
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
     if (e.status === 409) {
@@ -607,7 +620,7 @@ async function remove() {
   if (!currentId) return;
   if (!confirm("删除这条备忘录？（进回收站，30 天后自动清理）")) return;
   try {
-    await api("/api/memos/" + encodeURIComponent(currentId), { method: "DELETE" });
+    await api("/api/memos/" + encodeURIComponent(currentId), { method: "DELETE", headers: listHeaders() });
     newMemo();
     toast("已删除，可在回收站恢复", "success");
     loadList();
@@ -615,12 +628,12 @@ async function remove() {
 }
 
 async function restoreFromTrash(id) {
-  try { await api("/api/memos/" + encodeURIComponent(id) + "/restore", { method: "POST" }); toast("已恢复", "success"); loadList(); }
+  try { await api("/api/memos/" + encodeURIComponent(id) + "/restore", { method: "POST", headers: listHeaders() }); toast("已恢复", "success"); loadList(); }
   catch (e) { toast("恢复失败：" + e.message, "error"); }
 }
 async function permanentDelete(id) {
   if (!confirm("彻底删除？不可恢复")) return;
-  try { await api("/api/memos/" + encodeURIComponent(id) + "/permanent", { method: "DELETE" }); toast("已彻底删除", "success"); loadList(); }
+  try { await api("/api/memos/" + encodeURIComponent(id) + "/permanent", { method: "DELETE", headers: listHeaders() }); toast("已彻底删除", "success"); loadList(); }
   catch (e) { toast("删除失败：" + e.message, "error"); }
 }
 
@@ -633,13 +646,13 @@ async function restorePrev() {
   } catch (e) { toast("恢复失败：" + e.message, "error"); }
 }
 async function openMemoRaw(id) {
-  var meta = await api("/api/memos/" + encodeURIComponent(id) + "/restore-prev", { method: "POST" });
+  var meta = await api("/api/memos/" + encodeURIComponent(id) + "/restore-prev", { method: "POST", headers: listHeaders() });
   currentMeta = meta;
   await reloadCurrent();
 }
 async function reloadCurrent() {
   if (!currentId) return;
-  var memo = await api("/api/memos/" + encodeURIComponent(currentId));
+  var memo = await api("/api/memos/" + encodeURIComponent(currentId), { headers: listHeaders() });
   pendingPinned = !!memo.pinned; pendingFavorite = !!memo.favorite;
   $("title").value = memo.title || ""; $("category").value = memo.category || ""; $("tags").value = (memo.tags || []).join(",");
   if (memo.enc === "e2e") { var key = keyFor(memo.hidden); $("content").value = key ? await decryptContent(memo.content, key) : ""; }
@@ -671,16 +684,13 @@ function loadScript(url, cb) {
   document.head.appendChild(s);
 }
 function loadMdLibs(cb) {
-  if (libsLoaded) return cb(!!window.marked);
-  loadScript("https://cdn.jsdelivr.net/npm/marked@12/marked.min.js", function (ok) {
-    if (!ok) loadScript("https://cdn.jsdmirror.com/npm/marked@12/marked.min.js", function (ok2) { loadPurify(cb, ok2); });
-    else loadPurify(cb, true);
-  });
-}
-function loadPurify(cb, markedOk) {
-  loadScript("https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js", function (ok) {
-    if (!ok) loadScript("https://cdn.jsdmirror.com/npm/dompurify@3/dist/purify.min.js", function () { libsLoaded = true; cb(markedOk); });
-    else { libsLoaded = true; cb(markedOk); }
+  if (libsLoaded) return cb(!!window.marked && !!window.DOMPurify);
+  // 两个库都由 Worker 自托管（/vendor/*），不依赖任何 CDN
+  loadScript("/vendor/marked.js", function (ok1) {
+    loadScript("/vendor/purify.js", function (ok2) {
+      libsLoaded = true;
+      cb(ok1 && ok2);
+    });
   });
 }
 $("previewBtn").onclick = function () {
@@ -732,6 +742,8 @@ $("shareClose").onclick = function () { $("shareModal").style.display = "none"; 
 $("shareModal").addEventListener("click", function (e) { if (e.target === $("shareModal")) $("shareModal").style.display = "none"; });
 $("shareCreate").onclick = async function () {
   try {
+    if (!currentId) { toast("先保存再分享", "info"); return; }
+    if (dirty()) await save(true);
     var active = currentMeta && currentMeta.share && new Date(currentMeta.share.expiresAt).getTime() > Date.now();
     var haveKey = active && sessionStorage.getItem("shareKey:" + currentMeta.share.token);
     if (active && haveKey) {
@@ -752,7 +764,7 @@ $("shareCreate").onclick = async function () {
 };
 $("shareRevoke").onclick = async function () {
   try {
-    await api("/api/memos/" + encodeURIComponent(currentId) + "/share", { method: "DELETE" });
+    await api("/api/memos/" + encodeURIComponent(currentId) + "/share", { method: "DELETE", headers: listHeaders() });
     if (currentMeta) delete currentMeta.share;
     $("shareResult").style.display = "none";
     $("shareRevoke").style.display = "none";
@@ -782,7 +794,7 @@ $("exportBtn").onclick = async function () {
     var metas = await api(listUrl(), { headers: listHeaders() });
     var out = [];
     for (var i = 0; i < metas.length; i++) {
-      var memo = await api("/api/memos/" + encodeURIComponent(memo_id(metas[i])));
+      var memo = await api("/api/memos/" + encodeURIComponent(memo_id(metas[i])), { headers: listHeaders() });
       var text = "";
       if (memo.enc === "e2e") {
         var key = keyFor(memo.hidden);
@@ -971,17 +983,18 @@ function loadScript(url, cb) {
       text = data.content || "";
     }
 
-    loadScript("https://cdn.jsdelivr.net/npm/marked@12/marked.min.js", function (ok) {
-      if (!ok) loadScript("https://cdn.jsdmirror.com/npm/marked@12/marked.min.js", function () {});
-      var html;
-      if (window.marked) html = marked.parse(text);
-      else html = "<pre>" + esc(text) + "</pre>";
-      loadScript("https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js", function (ok2) {
-        if (!ok2) loadScript("https://cdn.jsdmirror.com/npm/dompurify@3/dist/purify.min.js", function () { finish(html); });
-        else finish(html);
+    loadScript("/vendor/marked.js", function (ok1) {
+      loadScript("/vendor/purify.js", function (ok2) {
+        // 两者都就绪才渲染 HTML；否则纯文本兜底，绝不注入未消毒内容
+        if (ok1 && ok2 && window.marked && window.DOMPurify) {
+          $("sc").innerHTML = DOMPurify.sanitize(marked.parse(text));
+        } else {
+          $("sc").textContent = text;
+        }
+        // 解密成功后抹掉地址栏里的 #k（避免密钥留在历史记录/地址栏被旁观）
+        try { history.replaceState(null, "", location.pathname); } catch (e) {}
       });
     });
-    function finish(html) { $("sc").innerHTML = window.DOMPurify ? DOMPurify.sanitize(html) : html; }
   } catch (e) {
     $("st").textContent = "加载失败";
     $("sm").textContent = e.message;
