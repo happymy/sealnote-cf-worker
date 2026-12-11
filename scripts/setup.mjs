@@ -45,13 +45,17 @@ if (!env.HIDDEN_PASSWORD) {
   changed = true;
   console.log("已生成 HIDDEN_PASSWORD（见 .env）");
 }
+for (const k of ["WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"]) {
+  if (!(k in env)) { env[k] = ""; changed = true; }
+}
 
 if (changed) {
   writeFileSync(envPath, Object.entries(env).map(([k, v]) => `${k}="${v}"`).join("\n") + "\n");
   console.log("已写入 " + envPath);
 }
 
-for (const name of ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD"]) {
+const names = ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD", "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"];
+for (const name of names) {
   console.log("推送 secret " + name + " …");
   execSync(`npx wrangler secret put ${name}`, { input: env[name] + "\n", stdio: ["pipe", "inherit", "inherit"] });
 }

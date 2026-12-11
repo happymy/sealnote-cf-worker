@@ -1,32 +1,52 @@
-import { UI_HTML } from "./ui";
+import { UI_HTML, SHARE_HTML, SW_JS, MANIFEST_JSON, ICON_SVG } from "./ui";
 
 export interface Env {
   MEMO_KV: KVNamespace;
-  MEMO_KEY?: string; // base64url 32 字节 AES-256 密钥，部署时生成，只存 secret，不入库
-  HIDDEN_PATH?: string; // 隐藏分类入口路径段，部署时生成，只存 secret，不入库
-  AUTH_USER?: string; // 登录账号（vars）
-  AUTH_PASSWORD?: string; // 登录密码（secret）
-  HIDDEN_PASSWORD?: string; // 隐藏分类密码（secret），参与隐藏分类加密
+  MEMO_KEY?: string; // base64url 32 字节 AES-256 密钥（secret），服务端加密旧格式用
+  HIDDEN_PATH?: string; // 隐藏分类入口路径段（secret）
+  AUTH_USER?: string; // 登录账号（secret/.env）
+  AUTH_PASSWORD?: string; // 登录密码（secret/.env）
+  HIDDEN_PASSWORD?: string; // 隐藏分类密码（secret/.env）
+  WEBDAV_URL?: string; // WebDAV 备份地址（.env，可选）
+  WEBDAV_USER?: string;
+  WEBDAV_PASS?: string;
 }
 
-// KV 单值上限 25 MiB（官方文档）。分片是为了存储更长的文档：
-// 每片 1 MiB，控制单次调用 KV 操作数（免费档 1000 次），大文档可并行读写。
+// KV 单值上限 25 MiB。分片是为了存储更长的文档：每片 1 MiB，
+// 控制单次调用 KV 操作数，大文档并行读写。
 const CHUNK_SIZE = 1 << 20;
+const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+const TRASH_TTL_MS = 30 * 24 * 3600 * 1000;
+const PREV_MAX_BYTES = 20 * 1024 * 1024; // 超过此大小不做版本快照
+
+type Enc = "e2e" | "server"; // e2e=客户端加密（content 为 base64 密文），server=服务端加密，缺省=明文
 
 interface MemoMeta {
   id: string;
   title: string;
   category: string;
+  tags: string[];
   hidden: boolean;
+  pinned: boolean;
+  favorite: boolean;
   createdAt: string;
   updatedAt: string;
-  encrypted: boolean;
+  deletedAt?: string;
+  enc?: Enc;
   chunks: number;
-  iv?: string; // base64，仅加密时（密钥本身不入库）
+  iv?: string; // base64，仅 server 加密
+  hasPrev?: boolean;
+  share?: { token: string; expiresAt: string };
 }
 
 const metaKey = (id: string) => `memo:${id}/meta`;
 const chunkKey = (id: string, n: number) => `memo:${id}/${n}`;
+const prevKey = (id: string) => `memo:${id}/prev`;
+const prevMetaKey = (id: string) => `memo:${id}/prevmeta`;
+const INDEX_KEY = "index:memos";
+const sessionKey = (token: string) => `session:${token}`;
+const shareMetaKey = (token: string) => `share:${token}/meta`;
+const shareChunkKey = (token: string, n: number) => `share:${token}/${n}`;
 
 function b64(buf: Uint8Array): string {
   let s = "";
@@ -41,11 +61,9 @@ function unb64(s: string): Uint8Array {
   return out;
 }
 
-// base64url → bytes（补齐 padding）
 function b64urlToBytes(s: string): Uint8Array {
   const b = s.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = b + "=".repeat((4 - (b.length % 4)) % 4);
-  return unb64(padded);
+  return unb64(b + "=".repeat((4 - (b.length % 4)) % 4));
 }
 
 let cached: { key: string; aes: CryptoKey } | null = null;
@@ -60,7 +78,6 @@ async function getAesKey(memoKey?: string): Promise<CryptoKey | null> {
   return aes;
 }
 
-// 隐藏分类密钥：HIDDEN_PASSWORD 经 PBKDF2-SHA256 派生（固定 salt，isolate 内缓存）
 let hiddenCached: { pw: string; aes: CryptoKey } | null = null;
 async function getHiddenKey(pw?: string): Promise<CryptoKey | null> {
   if (!pw) return null;
@@ -77,72 +94,157 @@ async function getHiddenKey(pw?: string): Promise<CryptoKey | null> {
   return aes;
 }
 
+type Keys = { normal: CryptoKey | null; hidden: CryptoKey | null };
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
-
-const SESSION_TTL_MS = 30 * 24 * 3600 * 1000; // 30 天
-const sessionKey = (token: string) => `session:${token}`;
-
-async function checkAuth(request: Request, kv: KVNamespace): Promise<boolean> {
-  const auth = request.headers.get("Authorization");
-  if (!auth || !auth.startsWith("Bearer ")) return false;
-  const session = await kv.get(sessionKey(auth.slice(7)), "json") as { expiresAt?: string } | null;
-  return !!session && new Date(session.expiresAt as string).getTime() > Date.now();
-}
 
 async function readMeta(kv: KVNamespace, id: string): Promise<MemoMeta | null> {
   return kv.get(metaKey(id), "json") as Promise<MemoMeta | null>;
 }
 
-async function writeChunks(kv: KVNamespace, id: string, bytes: Uint8Array, oldChunks: number): Promise<number> {
+async function writeChunks(kv: KVNamespace, prefix: string, bytes: Uint8Array, oldChunks: number): Promise<number> {
   const count = Math.ceil(bytes.length / CHUNK_SIZE);
   await Promise.all(
-    Array.from({ length: count }, (_, n) =>
-      kv.put(chunkKey(id, n), bytes.subarray(n * CHUNK_SIZE, (n + 1) * CHUNK_SIZE) as unknown as ArrayBuffer),
-    ),
+    Array.from({ length: count }, (_, n) => kv.put(`${prefix}/${n}`, bytes.subarray(n * CHUNK_SIZE, (n + 1) * CHUNK_SIZE) as unknown as ArrayBuffer)),
   );
-  for (let n = count; n < oldChunks; n++) await kv.delete(chunkKey(id, n));
+  for (let n = count; n < oldChunks; n++) await kv.delete(`${prefix}/${n}`);
   return count;
+}
+
+async function readIndex(kv: KVNamespace): Promise<MemoMeta[] | null> {
+  return kv.get(INDEX_KEY, "json") as Promise<MemoMeta[] | null>;
+}
+
+async function writeIndex(kv: KVNamespace, metas: MemoMeta[]): Promise<void> {
+  await kv.put(INDEX_KEY, JSON.stringify(metas));
+}
+
+// ponytail: 单用户场景，索引读改写无锁；并发多端同时写可能丢更新，升级路径=Durable Object
+async function upsertIndex(kv: KVNamespace, meta: MemoMeta): Promise<void> {
+  const idx = (await readIndex(kv)) ?? [];
+  const i = idx.findIndex((m) => m.id === meta.id);
+  if (i >= 0) idx[i] = meta;
+  else idx.push(meta);
+  await writeIndex(kv, idx);
+}
+
+async function removeFromIndex(kv: KVNamespace, id: string): Promise<void> {
+  const idx = (await readIndex(kv)) ?? [];
+  await writeIndex(kv, idx.filter((m) => m.id !== id));
+}
+
+// 索引缺失时从 kv.list 重建（如手工恢复 KV 后）
+async function getIndexOrRebuild(kv: KVNamespace): Promise<MemoMeta[]> {
+  const idx = await readIndex(kv);
+  if (idx) return idx;
+  const listed = await kv.list({ prefix: "memo:" });
+  const ids = listed.keys.map((k) => k.name).filter((n) => n.endsWith("/meta")).map((n) => n.slice(5, -5));
+  const metas = (await Promise.all(ids.map((id) => readMeta(kv, id)))).filter((m): m is MemoMeta => !!m);
+  await writeIndex(kv, metas);
+  return metas;
+}
+
+async function deleteMemoKeys(kv: KVNamespace, meta: MemoMeta): Promise<void> {
+  await kv.delete(metaKey(meta.id));
+  await Promise.all(Array.from({ length: meta.chunks }, (_, n) => kv.delete(chunkKey(meta.id, n))));
+  await kv.delete(prevKey(meta.id));
+  await kv.delete(prevMetaKey(meta.id));
+  if (meta.share) {
+    await kv.delete(shareMetaKey(meta.share.token));
+    const sm = (await kv.get(shareMetaKey(meta.share.token), "json")) as { chunks?: number } | null;
+    for (let n = 0; n < (sm?.chunks ?? 0); n++) await kv.delete(shareChunkKey(meta.share.token, n));
+  }
 }
 
 async function saveMemo(
   kv: KVNamespace,
   id: string,
-  body: { title?: string; content?: string; category?: string; hidden?: boolean },
-  keys: { normal: CryptoKey | null; hidden: CryptoKey | null },
-): Promise<MemoMeta> {
+  body: Record<string, unknown>,
+  keys: Keys,
+): Promise<{ meta: MemoMeta; conflict?: boolean }> {
   const old = await readMeta(kv, id);
+  if (old && typeof body.baseUpdatedAt === "string" && body.baseUpdatedAt !== old.updatedAt) {
+    return { meta: old, conflict: true };
+  }
   const now = new Date().toISOString();
-  const hidden = body.hidden ?? old?.hidden ?? false;
+  const hidden = (body.hidden as boolean) ?? old?.hidden ?? false;
   const aesKey = hidden ? keys.hidden : keys.normal;
+  const tags = Array.isArray(body.tags) ? (body.tags as unknown[]).filter((t) => typeof t === "string") : old?.tags ?? [];
+
+  // 更新时快照旧版本（单版 prev，超过 PREV_MAX_BYTES 跳过）
+  let prevWritten = false;
+  if (old && old.chunks > 0) {
+    const parts = await Promise.all(
+      Array.from({ length: old.chunks }, (_, n) => kv.get(chunkKey(id, n), "arrayBuffer")),
+    );
+    let total = 0;
+    for (const p of parts) total += p ? p.byteLength : 0;
+    if (total > 0 && total <= PREV_MAX_BYTES) {
+      const bytes = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        if (!p) continue;
+        bytes.set(new Uint8Array(p), off);
+        off += p.byteLength;
+      }
+      await kv.put(prevKey(id), bytes as unknown as ArrayBuffer);
+      await kv.put(
+        prevMetaKey(id),
+        JSON.stringify({ enc: old.enc ?? null, iv: old.iv }),
+      );
+      prevWritten = true;
+    }
+  }
+
   const meta: MemoMeta = {
     id,
-    title: body.title ?? old?.title ?? "",
-    category: body.category ?? old?.category ?? "",
+    title: (body.title as string) ?? old?.title ?? "",
+    category: (body.category as string) ?? old?.category ?? "",
+    tags,
     hidden,
+    pinned: (body.pinned as boolean) ?? old?.pinned ?? false,
+    favorite: (body.favorite as boolean) ?? old?.favorite ?? false,
     createdAt: old?.createdAt ?? now,
     updatedAt: now,
-    encrypted: !!aesKey,
     chunks: 0,
+    hasPrev: !!old && (prevWritten || !!old.hasPrev),
   };
-  let bytes = new TextEncoder().encode(body.content as string);
-  if (aesKey) {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    bytes = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, bytes));
-    meta.iv = b64(iv);
+
+  const content = body.content as string | undefined;
+  if (content !== undefined) {
+    if (body.enc === "e2e") {
+      // content 为客户端给的 base64(iv+密文)，存解码后的原始字节；读取时再 b64 返回
+      meta.enc = "e2e";
+      meta.chunks = await writeChunks(kv, `memo:${id}`, unb64(content), old?.chunks ?? 0);
+    } else if (aesKey) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encBytes = new Uint8Array(
+        await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, new TextEncoder().encode(content)),
+      );
+      meta.enc = "server";
+      meta.iv = b64(iv);
+      meta.chunks = await writeChunks(kv, `memo:${id}`, encBytes, old?.chunks ?? 0);
+    } else {
+      meta.enc = undefined;
+      meta.chunks = await writeChunks(kv, `memo:${id}`, new TextEncoder().encode(content), old?.chunks ?? 0);
+    }
+  } else {
+    // 仅改元数据：保留原分片
+    meta.enc = old?.enc;
+    meta.iv = old?.iv;
+    meta.chunks = old?.chunks ?? 0;
   }
-  meta.chunks = await writeChunks(kv, id, bytes, old?.chunks ?? 0);
+
+  if (old?.share) meta.share = old.share;
   await kv.put(metaKey(id), JSON.stringify(meta));
-  return meta;
+  await upsertIndex(kv, meta);
+  return { meta };
 }
 
-async function readMemo(kv: KVNamespace, id: string, keys: { normal: CryptoKey | null; hidden: CryptoKey | null }): Promise<Record<string, unknown> | null> {
-  const meta = await readMeta(kv, id);
-  if (!meta) return null;
-  const aesKey = meta.hidden ? keys.hidden : keys.normal;
-  if (meta.encrypted && !aesKey) return { ...meta, content: null, needKey: true };
+async function assembleBytes(kv: KVNamespace, prefix: string, chunks: number): Promise<Uint8Array> {
   const parts = await Promise.all(
-    Array.from({ length: meta.chunks }, (_, n) => kv.get(chunkKey(id, n), "arrayBuffer")),
+    Array.from({ length: chunks }, (_, n) => kv.get(`${prefix}/${n}`, "arrayBuffer")),
   );
   let total = 0;
   for (const p of parts) total += p ? p.byteLength : 0;
@@ -153,32 +255,51 @@ async function readMemo(kv: KVNamespace, id: string, keys: { normal: CryptoKey |
     bytes.set(new Uint8Array(p), off);
     off += p.byteLength;
   }
-  let content: string;
-  if (meta.encrypted) {
-    content = new TextDecoder().decode(
-      await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(meta.iv as string) }, aesKey as CryptoKey, bytes),
+  return bytes;
+}
+
+async function decodeContent(kv: KVNamespace, prefix: string, meta: MemoMeta, keys: Keys): Promise<unknown> {
+  const bytes = await assembleBytes(kv, prefix, meta.chunks);
+  if (meta.enc === "e2e") return b64(bytes); // base64 密文原样返回，客户端解密
+  if (meta.enc === "server") {
+    const aesKey = meta.hidden ? keys.hidden : keys.normal;
+    if (!aesKey) return { needKey: true };
+    return new TextDecoder().decode(
+      await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(meta.iv as string) }, aesKey, bytes),
     );
-  } else {
-    content = new TextDecoder().decode(bytes);
   }
+  return new TextDecoder().decode(bytes);
+}
+
+async function readMemo(kv: KVNamespace, id: string, keys: Keys): Promise<Record<string, unknown> | null> {
+  const meta = await readMeta(kv, id);
+  if (!meta) return null;
+  const content = await decodeContent(kv, `memo:${id}`, meta, keys);
   return { ...meta, content };
 }
 
-async function deleteMemo(kv: KVNamespace, id: string): Promise<boolean> {
-  const meta = await readMeta(kv, id);
-  if (!meta) return false;
-  await kv.delete(metaKey(id));
-  await Promise.all(Array.from({ length: meta.chunks }, (_, n) => kv.delete(chunkKey(id, n))));
-  return true;
+async function listMemos(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> {
+  const idx = await getIndexOrRebuild(kv);
+  const now = Date.now();
+  const kept: MemoMeta[] = [];
+  for (const m of idx) {
+    if (m.deletedAt && now - new Date(m.deletedAt).getTime() > TRASH_TTL_MS) {
+      await deleteMemoKeys(kv, m); // 懒清理过期回收站
+      continue;
+    }
+    kept.push(m);
+  }
+  if (kept.length !== idx.length) await writeIndex(kv, kept);
+  const shown = kept.filter((m) => !m.deletedAt && m.hidden === hidden);
+  shown.sort(
+    (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt),
+  );
+  return shown;
 }
 
-async function listMemos(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> {
-  const listed = await kv.list({ prefix: "memo:" });
-  const ids = listed.keys.map((k) => k.name).filter((n) => n.endsWith("/meta")).map((n) => n.slice(5, -5));
-  const metas = (await Promise.all(ids.map((id) => readMeta(kv, id)))).filter((m): m is MemoMeta => !!m);
-  const shown = metas.filter((m) => m.hidden === hidden);
-  shown.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return shown;
+async function listTrash(kv: KVNamespace): Promise<MemoMeta[]> {
+  const idx = await readIndex(kv) ?? [];
+  return idx.filter((m) => m.deletedAt).sort((a, b) => (b.deletedAt as string).localeCompare(a.deletedAt as string));
 }
 
 function renderUi(env: Env, hidden: boolean): Response {
@@ -190,18 +311,45 @@ function renderUi(env: Env, hidden: boolean): Response {
   });
 }
 
+async function checkAuth(request: Request, kv: KVNamespace): Promise<string | null> {
+  const auth = request.headers.get("Authorization");
+  if (auth && auth.startsWith("Bearer ")) {
+    const s = await kv.get(sessionKey(auth.slice(7)), "json") as { expiresAt?: string } | null;
+    if (s && new Date(s.expiresAt as string).getTime() > Date.now()) return auth.slice(7);
+  }
+  return null;
+}
+
+function webdavHeaders(env: Env): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (env.WEBDAV_USER) {
+    h.Authorization = "Basic " + btoa(`${env.WEBDAV_USER}:${env.WEBDAV_PASS ?? ""}`);
+  }
+  return h;
+}
+
+const BACKUP_FILE = "memo-v2-latest.json";
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const kv = env.MEMO_KV;
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // 静态资源与页面
+    if (path === "/manifest.webmanifest") {
+      return new Response(MANIFEST_JSON, { headers: { "Content-Type": "application/manifest+json" } });
+    }
+    if (path === "/sw.js") return new Response(SW_JS, { headers: { "Content-Type": "text/javascript" } });
+    if (path === "/icon.svg") return new Response(ICON_SVG, { headers: { "Content-Type": "image/svg+xml" } });
+    const sharePath = path.match(/^\/s\/([^/]+)$/);
+    if (sharePath) return new Response(SHARE_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     const hiddenEntry = !!env.HIDDEN_PATH && path === "/" + env.HIDDEN_PATH;
     if (path === "/" || hiddenEntry) return renderUi(env, hiddenEntry);
 
     if (!path.startsWith("/api/")) return json({ error: "Not Found" }, 404);
 
-    const kv = env.MEMO_KV;
-
+    // 登录（免鉴权）
     if (path === "/api/login" && request.method === "POST") {
       const body = await request.json<{ user?: string; password?: string }>().catch(() => null);
       if (!body || body.user !== env.AUTH_USER || body.password !== env.AUTH_PASSWORD) {
@@ -215,8 +363,42 @@ export default {
       return json({ token, expiresAt });
     }
 
-    if (!(await checkAuth(request, kv))) return json({ error: "未登录" }, 401);
+    // 注销：Authorization 头或 body {token}（sendBeacon 用）
+    if (path === "/api/logout" && request.method === "POST") {
+      let token = checkAuthSync(request);
+      if (!token) {
+        const body = await request.json<{ token?: string }>().catch(() => null);
+        token = body?.token;
+      }
+      if (token) await kv.delete(sessionKey(token));
+      return json({ ok: true });
+    }
 
+    // 分享只读接口（免登录）
+    const shareGet = path.match(/^\/api\/share\/([^/]+)$/);
+    if (shareGet && request.method === "GET") {
+      const token = decodeURIComponent(shareGet[1]);
+      const sm = (await kv.get(shareMetaKey(token), "json")) as
+        | ({ expiresAt: string; chunks: number } & MemoMeta)
+        | null;
+      if (!sm) return json({ error: "Not Found" }, 404);
+      if (new Date(sm.expiresAt).getTime() < Date.now()) return json({ error: "分享已过期" }, 410);
+      const content = await decodeContent(kv, `share:${token}`, sm as MemoMeta, {
+        normal: await getAesKey(env.MEMO_KEY),
+        hidden: await getHiddenKey(env.HIDDEN_PASSWORD),
+      });
+      return json({
+        title: sm.title,
+        category: sm.category,
+        enc: sm.enc ?? null,
+        expiresAt: sm.expiresAt,
+        createdAt: sm.createdAt,
+        content,
+      });
+    }
+
+    // 其余接口需登录
+    if (!(await checkAuth(request, kv))) return json({ error: "未登录" }, 401);
     const keys = { normal: await getAesKey(env.MEMO_KEY), hidden: await getHiddenKey(env.HIDDEN_PASSWORD) };
 
     if (path === "/api/memos") {
@@ -224,37 +406,184 @@ export default {
         const hidden = url.searchParams.get("hidden") === "1";
         if (hidden) {
           if (request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH) return json({ error: "Forbidden" }, 403);
-          if (request.headers.get("X-Hidden-Password") !== env.HIDDEN_PASSWORD) return json({ error: "隐藏分类密码错误" }, 403);
+          if (request.headers.get("X-Hidden-Password") !== env.HIDDEN_PASSWORD) {
+            return json({ error: "隐藏分类密码错误" }, 403);
+          }
         }
         return json(await listMemos(kv, hidden));
       }
       if (request.method === "POST") {
-        const body = await request.json<{ title?: string; content?: string; category?: string; hidden?: boolean }>().catch(() => null);
+        const body = await request.json<Record<string, unknown>>().catch(() => null);
         if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
         const id = crypto.randomUUID();
-        return json(await saveMemo(kv, id, body, keys), 201);
+        const { meta } = await saveMemo(kv, id, body, keys);
+        return json(meta, 201);
       }
       return json({ error: "Method Not Allowed" }, 405);
     }
 
-    const m = path.match(/^\/api\/memos\/([^/]+)$/);
+    if (path === "/api/trash" && request.method === "GET") return json(await listTrash(kv));
+
+    if (path === "/api/backup" && request.method === "POST") {
+      if (!env.WEBDAV_URL) return json({ error: "未配置 WEBDAV_URL" }, 400);
+      const idx = (await readIndex(kv)) ?? [];
+      const memos = [];
+      for (const m of idx.filter((x) => !x.deletedAt)) {
+        const bytes = await assembleBytes(kv, `memo:${m.id}`, m.chunks);
+        memos.push({ ...m, data: b64(bytes) });
+      }
+      const dump = JSON.stringify({ exportedAt: new Date().toISOString(), memos });
+      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + BACKUP_FILE, {
+        method: "PUT",
+        headers: { ...webdavHeaders(env), "Content-Type": "application/json" },
+        body: dump,
+      });
+      if (!res.ok) return json({ error: "WebDAV PUT 失败: " + res.status }, 502);
+      return json({ ok: true, count: memos.length, file: BACKUP_FILE });
+    }
+
+    if (path === "/api/restore-backup" && request.method === "POST") {
+      if (!env.WEBDAV_URL) return json({ error: "未配置 WEBDAV_URL" }, 400);
+      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + BACKUP_FILE, {
+        headers: webdavHeaders(env),
+      });
+      if (!res.ok) return json({ error: "读取备份失败: " + res.status }, 502);
+      const dump = (await res.json()) as { memos: Array<Record<string, unknown>> };
+      let imported = 0;
+      for (const entry of dump.memos ?? []) {
+        const id = crypto.randomUUID();
+        const bytes = unb64(entry.data as string);
+        const chunks = await writeChunks(kv, `memo:${id}`, bytes, 0);
+        const meta: MemoMeta = {
+          id,
+          title: (entry.title as string) ?? "",
+          category: (entry.category as string) ?? "",
+          tags: Array.isArray(entry.tags) ? (entry.tags as string[]) : [],
+          hidden: !!entry.hidden,
+          pinned: !!entry.pinned,
+          favorite: !!entry.favorite,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          enc: entry.enc as Enc | undefined,
+          iv: entry.iv as string | undefined,
+          chunks,
+        };
+        await kv.put(metaKey(id), JSON.stringify(meta));
+        await upsertIndex(kv, meta);
+        imported++;
+      }
+      return json({ ok: true, imported });
+    }
+
+    const m = path.match(/^\/api\/memos\/([^/]+)(?:\/(permanent|restore|restore-prev|share))?$/);
     if (m) {
       const id = decodeURIComponent(m[1]);
+      const sub = m[2];
 
-      if (request.method === "GET") {
-        const memo = await readMemo(kv, id, keys);
-        return memo ? json(memo) : json({ error: "Not Found" }, 404);
+      if (!sub) {
+        if (request.method === "GET") {
+          const memo = await readMemo(kv, id, keys);
+          return memo ? json(memo) : json({ error: "Not Found" }, 404);
+        }
+        if (request.method === "PUT") {
+          const old = await readMeta(kv, id);
+          if (!old) return json({ error: "Not Found" }, 404);
+          const body = await request.json<Record<string, unknown>>().catch(() => null);
+          if (!body) return json({ error: "bad json" }, 400);
+          const { meta, conflict } = await saveMemo(kv, id, body, keys);
+          if (conflict) return json({ error: "冲突：已在别处修改，请刷新", current: meta }, 409);
+          return json(meta);
+        }
+        if (request.method === "DELETE") {
+          const old = await readMeta(kv, id);
+          if (!old) return json({ error: "Not Found" }, 404);
+          old.deletedAt = new Date().toISOString();
+          await kv.put(metaKey(id), JSON.stringify(old));
+          await upsertIndex(kv, old);
+          return json({ ok: true });
+        }
+        return json({ error: "Method Not Allowed" }, 405);
       }
-      if (request.method === "PUT") {
+
+      if (sub === "permanent" && request.method === "DELETE") {
         const old = await readMeta(kv, id);
         if (!old) return json({ error: "Not Found" }, 404);
-        const body = await request.json<{ title?: string; content?: string; category?: string; hidden?: boolean }>().catch(() => null);
-        if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
-        return json(await saveMemo(kv, id, body, keys));
+        await deleteMemoKeys(kv, old);
+        await removeFromIndex(kv, id);
+        return json({ ok: true });
       }
-      if (request.method === "DELETE") {
-        const ok = await deleteMemo(kv, id);
-        return ok ? json({ ok: true }) : json({ error: "Not Found" }, 404);
+
+      if (sub === "restore" && request.method === "POST") {
+        const old = await readMeta(kv, id);
+        if (!old || !old.deletedAt) return json({ error: "Not Found" }, 404);
+        delete old.deletedAt;
+        old.updatedAt = new Date().toISOString();
+        await kv.put(metaKey(id), JSON.stringify(old));
+        await upsertIndex(kv, old);
+        return json(old);
+      }
+
+      if (sub === "restore-prev" && request.method === "POST") {
+        const old = await readMeta(kv, id);
+        const pm = (await kv.get(prevMetaKey(id), "json")) as { enc?: Enc | null; iv?: string } | null;
+        if (!old || !pm) return json({ error: "没有上一版" }, 404);
+        const prevBytes = await kv.get(prevKey(id), "arrayBuffer");
+        if (!prevBytes) return json({ error: "没有上一版" }, 404);
+        const chunks = await writeChunks(kv, `memo:${id}`, new Uint8Array(prevBytes), old.chunks);
+        old.enc = pm.enc ?? undefined;
+        old.iv = pm.iv;
+        old.chunks = chunks;
+        old.hasPrev = false;
+        old.updatedAt = new Date().toISOString();
+        await kv.delete(prevKey(id));
+        await kv.delete(prevMetaKey(id));
+        await kv.put(metaKey(id), JSON.stringify(old));
+        await upsertIndex(kv, old);
+        return json(old);
+      }
+
+      if (sub === "share") {
+        if (request.method === "POST") {
+          const old = await readMeta(kv, id);
+          if (!old) return json({ error: "Not Found" }, 404);
+          if (old.share && new Date(old.share.expiresAt).getTime() > Date.now()) {
+            return json({ token: old.share.token, expiresAt: old.share.expiresAt, path: "/s/" + old.share.token });
+          }
+          const ttlDays = Math.min(Math.max(Number((await request.json().catch(() => ({})))?.ttlDays) || 7, 1), 365);
+          const token = crypto.randomUUID();
+          const bytes = await assembleBytes(kv, `memo:${id}`, old.chunks);
+          const chunks = await writeChunks(kv, `share:${token}`, bytes, 0);
+          const expiresAt = new Date(Date.now() + ttlDays * 24 * 3600 * 1000).toISOString();
+          await kv.put(
+            shareMetaKey(token),
+            JSON.stringify({
+              title: old.title,
+              category: old.category,
+              enc: old.enc,
+              iv: old.iv,
+              hidden: old.hidden,
+              createdAt: new Date().toISOString(),
+              expiresAt,
+              chunks,
+            }),
+            { expirationTtl: Math.ceil((ttlDays * 24 * 3600 * 1000) / 1000) + 86400 },
+          );
+          old.share = { token, expiresAt };
+          await kv.put(metaKey(id), JSON.stringify(old));
+          await upsertIndex(kv, old);
+          return json({ token, expiresAt, path: "/s/" + token });
+        }
+        if (request.method === "DELETE") {
+          const old = await readMeta(kv, id);
+          if (!old || !old.share) return json({ error: "Not Found" }, 404);
+          const sm = (await kv.get(shareMetaKey(old.share.token), "json")) as { chunks?: number } | null;
+          await kv.delete(shareMetaKey(old.share.token));
+          for (let n = 0; n < (sm?.chunks ?? 0); n++) await kv.delete(shareChunkKey(old.share.token, n));
+          delete old.share;
+          await kv.put(metaKey(id), JSON.stringify(old));
+          await upsertIndex(kv, old);
+          return json({ ok: true });
+        }
       }
       return json({ error: "Method Not Allowed" }, 405);
     }
@@ -262,3 +591,9 @@ export default {
     return json({ error: "Not Found" }, 404);
   },
 };
+
+// sendBeacon 注销：无 Authorization 头时从 body 取 token（见 /api/logout）
+function checkAuthSync(request: Request): string | null {
+  const auth = request.headers.get("Authorization");
+  return auth && auth.startsWith("Bearer ") ? auth.slice(7) : null;
+}
