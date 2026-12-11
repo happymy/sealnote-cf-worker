@@ -3,11 +3,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
-  "vars": {
-    "AUTH_USER": "admin"
-  },
   "secrets": {
-    "required": ["MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD"]
+    "required": ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD"]
   },
   "routes": [
     {

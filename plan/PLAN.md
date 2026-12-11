@@ -17,7 +17,7 @@ Workers KV（绑定 MEMO_KV，分片存储）
 
 - 无数据库、无第三方运行时依赖，只有 `wrangler`（devDependency）。
 - 单 Worker 同时提供 API 和静态页面（`GET /` 返回内置 HTML）。
-- 机密变量：`MEMO_KEY`（普通条目加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径）、`AUTH_PASSWORD`（登录密码）、`HIDDEN_PASSWORD`（隐藏分类密码，参与加密），均部署时生成、存 secret、**不入库**。账号 `AUTH_USER` 存 vars。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
+- 机密变量：`MEMO_KEY`（普通条目加密密钥）、`HIDDEN_PATH`（隐藏分类入口路径）、`AUTH_USER`（登录账号）、`AUTH_PASSWORD`（登录密码）、`HIDDEN_PASSWORD`（隐藏分类密码，参与加密），均部署时生成、存 secret、**不入库**，全部在 `.env` 管理。本地开发用 `.env`（`secrets.required` 声明），生成/推送脚本 `scripts/setup.mjs`。
 - 鉴权：单用户。登录后发随机 token，session 存 KV（`session:{token}`，30 天），请求带 `Authorization: Bearer <token>`；未登录 401。
 
 ### KV 分片存储布局
@@ -119,7 +119,7 @@ npm run deploy           # 部署到 Cloudflare
 
 ### P1 — 上线前必须有
 
-- [x] **鉴权**：已实现（单用户）。账号 `AUTH_USER` 存 vars（wrangler.jsonc，默认 admin），密码 `AUTH_PASSWORD` 存 secret；`POST /api/login` 校验后发随机 token，session 存 KV（`session:{token}`，30 天过期 + expirationTtl），后续请求带 `Authorization: Bearer <token>`，未登录一律 401。参考 memory-note 的 token 模式。
+- [x] **鉴权**：已实现（单用户）。账号 `AUTH_USER`（默认 admin）与密码 `AUTH_PASSWORD` 都存 secret（`.env` / `wrangler secret`）；`POST /api/login` 校验后发随机 token，session 存 KV（`session:{token}`，30 天过期 + expirationTtl），后续请求带 `Authorization: Bearer <token>`，未登录一律 401。参考 memory-note 的 token 模式。
 - [ ] **列表索引键**：维护 `index:memos` 有序索引（或按日期分桶键），避免 N+1 读。
 - [x] **HTTPS/自定义域**：已绑定自定义域名（2026-12-11）。
 
