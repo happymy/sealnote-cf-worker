@@ -515,7 +515,9 @@ function dirty() {
 async function openMemo(id) {
   try {
     // 切换条目前落盘未保存的改动；失败则留在原条目，避免丢内容
-    if ((currentId && currentId !== id) || dirty()) { if (!(await save(true))) return; }
+    if ((currentId && currentId !== id) || dirty()) {
+      if (!(await save(true))) { toast("正在保存，请稍候再切换", "info"); return; }
+    }
     var memo = await api("/api/memos/" + encodeURIComponent(id), { headers: listHeaders() });
     currentId = memo.id;
     currentMeta = memo;
