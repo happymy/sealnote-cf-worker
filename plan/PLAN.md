@@ -58,10 +58,10 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 
 ### 功能清单
 
-- **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **关闭标签页即注销**（token/密钥只存 sessionStorage，关页自动失效；刷新不丢会话——pagehide 对刷新也触发，故不用它删 session）。
+- **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **会话只存页面内存**（token/派生密钥不落任何存储：刷新、Ctrl+Shift+T 恢复标签页、重开浏览器、关标签页都要重新登录）。
 - **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。**门槛覆盖隐藏条目的全部操作**：列表、读、改、删、恢复、彻底删除、版本回滚、分享，以及回收站（`/api/trash?hidden=1`）；反向也拦——把普通条目 `PUT` 成 `hidden:true` 同样要隐藏头，防止普通登录越界。
 - **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，**由 Worker 自托管 `/vendor/*`**，无第三方 CDN；加载失败退化为纯文本）；分享页同样渲染。
-- **分享（单次密钥）**：编辑器内分享按钮（可选天数，默认 7）→ 客户端生成**随机一次性密钥**重新加密当前内容上传为快照（服务端只见这份密文）；免登录只读页 `/s/{token}`；链接带 `#k=<一次性密钥>` fragment——**泄露也只解这一条，不暴露仓库主密钥**；密钥存 sessionStorage（`shareKey:{token}`），换设备可重新生成；可撤销；过期自动失效（410）。非 e2e 旧格式仍走服务端复制+解密。
+- **分享（单次密钥）**：编辑器内分享按钮（可选天数，默认 7）→ 客户端生成**随机一次性密钥**重新加密当前内容上传为快照（服务端只见这份密文）；免登录只读页 `/s/{token}`；链接带 `#k=<一次性密钥>` fragment——**泄露也只解这一条，不暴露仓库主密钥**；密钥只存当前页面内存，刷新后重新生成；可撤销；过期自动失效（410）。非 e2e 旧格式仍走服务端复制+解密。
 - **回收站**：删除进回收站（30 天懒清理），可恢复/彻底删除。
 - **版本历史**：更新时快照上一版（单版 prev），「恢复上一版」一键回退。
 - **置顶/收藏/标签**：pinned/favorite/tags 字段；列表置顶排序 + 📌⭐ 标记；标签逗号分隔输入，参与搜索。
@@ -76,7 +76,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | POST | `/api/login` | 免 | `{user,password}` → `{token,expiresAt}`；**限流：同 IP 5 分钟内 10 次失败后 429**（成功清零） |
-| POST | `/api/logout` | 头或 body token | 删 session（sendBeacon 用） |
+| POST | `/api/logout` | Bearer | 删 session |
 | GET | `/api/memos` | ✅ | 列表（隐藏模式需 X-Memo-Path + X-Hidden-Password） |
 | POST | `/api/memos` | ✅ | 新建 `{title?,content,category?,tags?,hidden?,pinned?,favorite?,enc?}` |
 | GET/PUT/DELETE | `/api/memos/:id` | ✅ | 读 / 整体更新（baseUpdatedAt 乐观锁，409 冲突）/ 软删除进回收站；隐藏条目需隐藏头 |

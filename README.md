@@ -4,7 +4,7 @@
 
 ```
 浏览器 ──AES-GCM 密文──> Worker ──密文分片──> Cloudflare KV
-   ↑ 密钥由登录密码 PBKDF2 派生，只存在 sessionStorage
+   ↑ 密钥由登录密码 PBKDF2 派生，只存在于当前页面的内存
 ```
 
 ## 隐私与安全模型
@@ -16,7 +16,7 @@
 | 正文 | ❌ 不可见 | 新条目为客户端 AES-GCM 加密，服务端只有密文分片 |
 | 标题 / 分类 / 标签 | ✅ 可见（明文） | 列表索引需要，无法加密后检索 |
 | 登录密码 | ❌ 不可见 | 只用于比对，不入库、不落日志 |
-| 派生密钥 | ❌ 不可见 | 只在浏览器内存/sessionStorage |
+| 派生密钥 | ❌ 不可见 | 只存在于浏览器内存，刷新即丢 |
 | 隐藏分类密钥 | ❌ 不可见 | 由 HIDDEN_PASSWORD 在浏览器派生，服务端只校验密码本身 |
 | 分享密钥 | ❌ 不可见 | 在 URL fragment（`#k=`），**不随 HTTP 请求发送** |
 
@@ -31,7 +31,7 @@
 - **密钥不进日志**：`#k` 在 fragment 里，浏览器不会把它放进 HTTP 请求，因此 Worker 日志、Cloudflare 日志、CDN 的 Referer 都看不到。分享页解密成功后还会把 `#k` 从地址栏抹掉。
 - **隐藏分类双门槛**：入口路径 `/ <HIDDEN_PATH>` + 密码。命中隐藏条目时，**读、改、删、分享、回收站**全部要求 `X-Memo-Path` + `X-Hidden-Password`（常量时间比较），普通登录无法越界。
 - **防爆破**：同一 IP 5 分钟内 10 次登录失败后返回 429（成功即清零）。
-- **会话**：token 为双 UUID（约 244 位熵）；服务端 KV 30 天自动过期；客户端只存 `sessionStorage`——**关闭标签页即需重新登录**，刷新不丢会话。
+- **会话**：token 为双 UUID（约 244 位熵）；服务端 KV 30 天自动过期；客户端 **只存在页面内存里**——刷新、Ctrl+Shift+T 恢复标签页、重开浏览器、关标签页都要重新登录。代价是每次 F5 需重新输密码。
 - **安全响应头**：`Content-Security-Policy`（脚本只允许 self 与 Cloudflare 边缘注入的 Insights 域名，无任何第三方 CDN）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`（跨域只发 origin）、`Cache-Control: no-store`（API 永不被缓存）、`frame-ancestors 'none'`（禁止被嵌入）。
 - **渲染**：所有用户内容走 `textContent`；Markdown 预览经 `marked` + `DOMPurify` 清洗，两个库由 Worker 自托管（`/vendor/*`）——**页面不向任何第三方发请求**。
 
@@ -137,7 +137,8 @@ npm run e2e      # 另一个终端：真实 Chromium 跑 22 项断言
 - **索引读改写无锁**：多端同时写可能丢一次索引更新（单用户场景可接受；升级路径是 Durable Object）。
 - **导出/导入是明文**：导出的 JSON 里正文是解密后的文本。
 - **备份是密文**：WebDAV 上只有密文分片，但没有恢复工具就只是归档；恢复走 `/api/restore-backup`。
-- **令牌与房间**：关闭标签页后服务端会话条目仍会保留至 30 天自然过期，但 token 已随 `sessionStorage` 销毁，无法再被使用。
+- **刷新要重新登录**：会话与密钥只存内存，F5、恢复标签页、重开浏览器都会回到登录页（自动保存已落盘，内容不丢；但刷新瞬间未保存的按键会丢）。
+- **服务端会话残留**：关闭标签页后服务端 session 条目仍保留至 30 天自然过期，但 token 已随内存销毁，无法再被使用。
 - **不做**：多用户、附件/图片存储、密钥轮换与恢复码、公开 API。换登录密码后旧条目需重新保存一次才能用新密钥加密。
 
 ## 许可

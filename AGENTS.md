@@ -9,7 +9,7 @@
 - KV 分片存储：`index:memos`（元数据索引，列表一次读取）+ `memo:{id}/meta` + `memo:{id}/{n}`（内容分片，每片 1 MiB）。**分片是为了存储更长的文档**。另有 `session:{token}`、`share:{token}/*`、`memo:{id}/prev*`。
 - 加密：**E2E 零知识**。正文在浏览器用登录密码派生密钥（PBKDF2-SHA256 100k，固定 salt）AES-GCM 加密后上传，服务端只存密文；隐藏分类条目用 HIDDEN_PASSWORD 派生密钥。旧格式 meta.enc=`server`（MEMO_KEY 服务端加密）仍可读。密钥/密码/路径均不入库。
 - 分类与隐藏：meta.category + hidden。隐藏分类从 `/<HIDDEN_PATH>` 进入 + `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）。**隐藏条目的读/改/删/恢复/分享/回收站全部受双门槛保护**；`hidden:true` 的新建或改挂同样要隐藏头。`/api/memos/:id` 的 id 必须是 UUID（防 KV 键污染）。
-- 鉴权：**单用户**。账号 `AUTH_USER`、密码 `AUTH_PASSWORD` 存 secret/.env；`POST /api/login` 发 token，session 存 KV（30 天）；token/密钥只存 sessionStorage——**关闭标签页即需重新登录**（刷新不丢会话），注销按钮另删服务端 session。登录限流：同 IP 5 分钟 10 次失败后 429。
+- 鉴权：**单用户**。账号 `AUTH_USER`、密码 `AUTH_PASSWORD` 存 secret/.env；`POST /api/login` 发 token，session 存 KV（30 天）；token 与派生密钥**只存页面内存**——刷新、恢复标签页、重开浏览器、关标签页都要重新登录，注销按钮另删服务端 session。登录限流：同 IP 5 分钟 10 次失败后 429。
 - 分享用**单次随机密钥**：客户端重加密副本上传快照，`#k` 只解该条，不暴露仓库主密钥。HTML 响应带 CSP/nosniff/Referrer-Policy；密码比较常量时间。
 - Markdown：「预览 MD」客户端渲染（marked + DOMPurify，**由 Worker 自托管 `/vendor/*`，不依赖 CDN**；两者任一加载失败则退化为纯文本，绝不注入未消毒 HTML）。
 - 变量管理：全部在 `.env`（gitignore），`wrangler.jsonc` 用 `secrets.required` 声明；生成/推送脚本 `scripts/setup.mjs`（幂等）。改线上值 = 编辑 .env → setup.mjs → deploy。
