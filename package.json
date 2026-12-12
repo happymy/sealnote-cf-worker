@@ -1,6 +1,7 @@
 {
   "name": "memo-v2-cf-worker",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
     "predev": "node scripts/vendor.mjs",

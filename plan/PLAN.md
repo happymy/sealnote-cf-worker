@@ -44,7 +44,8 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | `memo:{id}/{n}` | 内容分片，每片 ≤ **1 MiB**（E2E 时为密文字节流） |
 | `memo:{id}/prev` + `memo:{id}/prevmeta` | 上一版快照（单版；>20 MiB 跳过） |
 | `share:{token}/meta` + `share:{token}/{n}` | 分享快照（密文原样复制，免登录读取，带过期时间） |
-| `session:{token}` | 登录会话（30 天 TTL，滑动续期；`lastSeen` 节流更新、`fp`=IP+UA 指纹，用于登录点计数去重） |
+| `session:{token}` | 登录会话（30 天 TTL，滑动续期；`lastSeen` 只作 5 分钟节流标记） |
+| `device:{fp}` | 设备键（`SHA-256(IP+UA)` 指纹），30 分钟 TTL，登录点计数只 list 键名不读值 |
 
 - Worker 内存约 128 MiB，读写整篇重组 → **单篇建议 ≤ 100 MB**（中文 ≈ 3000 多万字）。
 - 免费档每次调用 1000 次 KV 操作：单次写入最多约 1000 片 ≈ 1 GiB。
@@ -60,9 +61,9 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 ### 功能清单
 
 - **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **会话只存页面内存**（token/派生密钥不落任何存储：刷新、Ctrl+Shift+T 恢复标签页、重开浏览器、关标签页都要重新登录）。
-- **多端登录提示**：允许多点同时登录；UI 顶部横条常驻显示 `GET /api/sessions` 的登录点数（按 `IP+UA` 指纹去重、只算 10 分钟内活跃，1 个绿色、多个红色，不可关闭，30s / 切回页面刷新）。刷新产生的旧会话不会顶高数字，关页后 10 分钟自然掉出。
+- **多端登录提示**：允许多点同时登录；UI 顶部横条常驻显示 `GET /api/sessions` 的登录点数（`device:{fp}` 键数量，`fp=SHA-256(IP+UA)`，30 分钟 TTL、`checkAuth` 节流续期；1 个绿色、多个红色，不可关闭，30s / 切回页面刷新）。刷新与多标签不会顶高数字，关页约 30 分钟后掉出。
 - **假密码**：`MEMO_SALT`（变量名伪装成加密盐）命中即 `wipeAll` 清空 `index:memos`/`memo:`/`share:`/`session:`/`rl:` 前缀，再照常发 token → 使用者看到一个干净的空库。不提示、不回滚；仅 WebDAV 备份可救。
-- **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。**门槛覆盖隐藏条目的全部操作**：列表、读、改、删、恢复、彻底删除、版本回滚、分享，以及回收站（`/api/trash?hidden=1`）；反向也拦——把普通条目 `PUT` 成 `hidden:true` 同样要隐藏头，防止普通登录越界。
+- **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。**门槛覆盖隐藏条目的全部操作**：列表、读、改、删、恢复、彻底删除、版本回滚、分享，以及回收站（`/api/trash?hidden=1`）；反向也拦——把普通条目 `PUT` 成 `hidden:true` 同样要隐藏头，防止普通登录越界。**跨分类移动必须带新内容**：正文用当前分类密钥加密（普通/隐藏密钥不同），只改 `hidden` 会得到解不开的条目，服务端直接 400。
 - **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，**由 Worker 自托管 `/vendor/*`**，无第三方 CDN；加载失败退化为纯文本）；分享页同样渲染。
 - **分享（单次密钥）**：编辑器内分享按钮（可选天数，默认 7）→ 客户端生成**随机一次性密钥**重新加密当前内容上传为快照（服务端只见这份密文）；免登录只读页 `/s/{token}`；链接带 `#k=<一次性密钥>` fragment——**泄露也只解这一条，不暴露仓库主密钥**；密钥只存当前页面内存，刷新后重新生成；可撤销；过期自动失效（410）。非 e2e 旧格式仍走服务端复制+解密。
 - **回收站**：删除进回收站（30 天懒清理），可恢复/彻底删除。
@@ -117,7 +118,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 npm install
 node scripts/setup.mjs   # 生成/补全 .env 机密变量并推送线上 secret
 npm run dev              # 本地开发（读 .env）
-npm run check            # API 安全边界回归（34 项）
+npm run check            # API 安全边界回归（37 项）
 npm run e2e              # UI 回归（真实 Chromium，24 项）
 npm run deploy           # 部署
 ```

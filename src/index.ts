@@ -19,6 +19,7 @@ export interface Env {
 // 控制单次调用 KV 操作数，大文档并行读写。
 const CHUNK_SIZE = 1 << 20;
 const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+const DEVICE_TTL_S = 30 * 60; // 设备键 30 分钟没请求就从"登录点"里掉出去
 const TRASH_TTL_MS = 30 * 24 * 3600 * 1000;
 const PREV_MAX_BYTES = 20 * 1024 * 1024; // 超过此大小不做版本快照
 
@@ -26,8 +27,8 @@ type Enc = "e2e" | "server"; // e2e=客户端加密（content 为 base64 密文�
 
 interface Session {
   expiresAt: string;
-  lastSeen?: string; // 登录点计数用：最近一次带 token 的请求（节流写）
-  fp?: string; // 设备指纹（IP + UA 的哈希），用于把同一浏览器的多个会话算作一个"点"
+  lastSeen?: string; // 节流标记：超过 5 分钟才刷新 session 与设备键的 TTL
+  fp?: string; // 设备指纹（IP + UA 哈希），对应 device:{fp} 键，用于统计登录点数
 }
 
 interface MemoMeta {
@@ -53,6 +54,7 @@ const chunkKey = (id: string, n: number) => `memo:${id}/${n}`;
 const prevKey = (id: string) => `memo:${id}/prev`;
 const prevMetaKey = (id: string) => `memo:${id}/prevmeta`;
 const INDEX_KEY = "index:memos";
+const deviceKey = (fp: string) => `device:${fp}`;
 const sessionKey = (token: string) => `session:${token}`;
 const shareMetaKey = (token: string) => `share:${token}/meta`;
 const shareChunkKey = (token: string, n: number) => `share:${token}/${n}`;
@@ -207,21 +209,11 @@ async function listKeys(kv: KVNamespace, prefix: string): Promise<string[]> {
   return names;
 }
 
-// 活跃登录点数：同一 IP + UA 的多个会话算一个点，只数最近 10 分钟内有过请求的
+// 活跃登录点数：按设备键（IP+UA 指纹）计数，只 list 键名、不读值。
+// 设备键 30 分钟 TTL，由 checkAuth 节流续期，关页后自然掉出。僵尸 session 不再影响计数与开销。
 async function countSessions(kv: KVNamespace): Promise<number> {
-  const names = await listKeys(kv, "session:");
-  const cutoff = Date.now() - 10 * 60 * 1000;
-  const seen = new Set<string>();
-  for (let i = 0; i < names.length; i += 20) {
-    const batch = names.slice(i, i + 20);
-    const vals = await Promise.all(batch.map((n) => kv.get(n, "json") as Promise<Session | null>));
-    vals.forEach((v, j) => {
-      if (!v || new Date(v.expiresAt).getTime() < Date.now()) return;
-      if (!v.lastSeen || new Date(v.lastSeen).getTime() <= cutoff) return;
-      seen.add(v.fp || batch[j]);
-    });
-  }
-  return seen.size;
+  const page = await kv.list({ prefix: "device:", limit: 1000 });
+  return page.keys.length;
 }
 
 // 设备指纹：只用来合并同一浏览器的会话，不落库、不含可还原的身份信息
@@ -247,7 +239,7 @@ async function deletePrefix(kv: KVNamespace, prefix: string): Promise<void> {
 // 假密码登录：销毁全部条目、分享与其它会话（失败静默，不让调用方看出异常）
 async function wipeAll(kv: KVNamespace): Promise<void> {
   await kv.delete(INDEX_KEY).catch(() => {});
-  for (const prefix of ["memo:", "share:", "session:", "rl:"]) await deletePrefix(kv, prefix).catch(() => {});
+  for (const prefix of ["memo:", "share:", "session:", "device:", "rl:"]) await deletePrefix(kv, prefix).catch(() => {});
 }
 
 // ponytail: 单用户场景，索引读改写无锁；并发多端同时写可能丢更新，升级路径=Durable Object
@@ -326,8 +318,9 @@ async function saveMemo(
   const tags = Array.isArray(body.tags) ? (body.tags as unknown[]).filter((t) => typeof t === "string") : old?.tags ?? [];
 
   // 更新且提供了新内容时才快照旧版本（单版 prev，超过 PREV_MAX_BYTES 跳过）
+  // 跨分类保存不写 prev：旧分片用另一个分类的密钥加密，回滚回来也解不开
   let prevWritten = false;
-  if (body.content !== undefined && old && old.chunks > 0) {
+  if (body.content !== undefined && old && old.chunks > 0 && hidden === old.hidden) {
     const parts = await Promise.all(
       Array.from({ length: old.chunks }, (_, n) => kv.get(chunkKey(id, n), "arrayBuffer")),
     );
@@ -455,7 +448,7 @@ function renderUi(env: Env, hidden: boolean): Response {
   // 注入内联 script：转义 < 防止 HIDDEN_PATH 里的 </script> 逃逸
   const path = JSON.stringify(env.HIDDEN_PATH ?? "").replace(/</g, "\\u003c");
   const inject = hidden ? `const HIDDEN=true;const HIDDEN_PATH=${path};` : "const HIDDEN=false;const HIDDEN_PATH='';";
-  return htmlResponse(UI_HTML.replace("/*__MODE__*/", inject));
+  return htmlResponse(UI_HTML.replace("/*__MODE__*/", () => inject));
 }
 
 type Wait = { waitUntil(p: Promise<unknown>): void };
@@ -469,11 +462,13 @@ async function checkAuth(request: Request, kv: KVNamespace, ctx?: Wait): Promise
     if (s && new Date(s.expiresAt).getTime() > Date.now()) {
       const now = Date.now();
       if (!s.lastSeen || now - new Date(s.lastSeen).getTime() > 5 * 60 * 1000) {
-        const p = kv
-          .put(sessionKey(token), JSON.stringify({ ...s, lastSeen: new Date(now).toISOString() }), {
+        const jobs = [
+          kv.put(sessionKey(token), JSON.stringify({ ...s, lastSeen: new Date(now).toISOString() }), {
             expirationTtl: Math.floor(SESSION_TTL_MS / 1000),
-          })
-          .catch(() => {});
+          }),
+        ];
+        if (s.fp) jobs.push(kv.put(deviceKey(s.fp), "1", { expirationTtl: DEVICE_TTL_S }));
+        const p = Promise.all(jobs).catch(() => {});
         if (ctx) ctx.waitUntil(p);
         else await p;
       }
@@ -504,14 +499,26 @@ export default {
 
     // 静态资源与页面
     if (path === "/manifest.webmanifest") {
-      return new Response(MANIFEST_JSON, { headers: { "Content-Type": "application/manifest+json" } });
+      return new Response(MANIFEST_JSON, {
+        headers: { "Content-Type": "application/manifest+json", "X-Content-Type-Options": "nosniff" },
+      });
     }
-    if (path === "/sw.js") return new Response(SW_JS, { headers: { "Content-Type": "text/javascript" } });
-    if (path === "/icon.svg") return new Response(ICON_SVG, { headers: { "Content-Type": "image/svg+xml" } });
+    if (path === "/sw.js")
+      return new Response(SW_JS, {
+        headers: { "Content-Type": "text/javascript", "X-Content-Type-Options": "nosniff" },
+      });
+    if (path === "/icon.svg")
+      return new Response(ICON_SVG, {
+        headers: { "Content-Type": "image/svg+xml", "X-Content-Type-Options": "nosniff" },
+      });
     // 自托管 Markdown 依赖：不请求第三方 CDN
     if (path === "/vendor/marked.js" || path === "/vendor/purify.js") {
       return new Response(path.endsWith("marked.js") ? MARKED_JS : PURIFY_JS, {
-        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=86400" },
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+        },
       });
     }
     const sharePath = path.match(/^\/s\/([^/]+)$/);
@@ -528,6 +535,8 @@ export default {
       const rlKey = "rl:" + ip;
       const attempts = Number((await kv.get(rlKey)) ?? 0);
       if (attempts >= 10) return json({ error: "尝试过多，请 5 分钟后再试" }, 429);
+      // 登录体只有 user/password，限制大小避免超大 JSON 占内存
+      if (Number(request.headers.get("Content-Length") ?? 0) > 4096) return json({ error: "请求体过大" }, 413);
       const body = await request.json<{ user?: string; password?: string }>().catch(() => null);
       // 两个比较都做常量时间；假密码（MEMO_SALT）命中同样算登录成功，但先销毁全部数据
       const hasDecoy = !!env.MEMO_SALT && env.MEMO_SALT !== env.AUTH_PASSWORD;
@@ -544,18 +553,26 @@ export default {
       const token = crypto.randomUUID() + crypto.randomUUID();
       const now = new Date();
       const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+      const fp = await sessionFp(request);
       await kv.put(
         sessionKey(token),
-        JSON.stringify({ expiresAt, lastSeen: now.toISOString(), fp: await sessionFp(request) }),
+        JSON.stringify({ expiresAt, lastSeen: now.toISOString(), fp }),
         { expirationTtl: Math.floor(SESSION_TTL_MS / 1000) },
       );
+      await kv.put(deviceKey(fp), "1", { expirationTtl: DEVICE_TTL_S });
       return json({ token, expiresAt });
     }
 
     // 注销：需带 Authorization（未带也返回 ok，不泄露 token 是否存在）
     if (path === "/api/logout" && request.method === "POST") {
       const auth = request.headers.get("Authorization");
-      if (auth && auth.startsWith("Bearer ")) await kv.delete(sessionKey(auth.slice(7)));
+      if (auth && auth.startsWith("Bearer ")) {
+        const token = auth.slice(7);
+        const s = (await kv.get(sessionKey(token), "json")) as Session | null;
+        await kv.delete(sessionKey(token));
+        // 同一浏览器还有别的标签在线时，30 秒内轮询会重新写回设备键
+        if (s?.fp) await kv.delete(deviceKey(s.fp)).catch(() => {});
+      }
       return json({ ok: true });
     }
 
@@ -704,8 +721,13 @@ export default {
 
       if (!sub) {
         if (request.method === "GET") {
-          const memo = await readMemo(kv, id, keys);
-          return memo ? json(memo) : json({ error: "Not Found" }, 404);
+          try {
+            const memo = await readMemo(kv, id, keys);
+            return memo ? json(memo) : json({ error: "Not Found" }, 404);
+          } catch {
+            // 密钥不匹配（换过分类/密码）时不要 500 裸崩，也不返回空正文让人误存覆盖
+            return json({ error: "条目无法解密（密钥不匹配）" }, 500);
+          }
         }
         if (request.method === "PUT") {
           const old = await readMeta(kv, id);
@@ -716,6 +738,10 @@ export default {
           if (bad) return json({ error: bad }, 400);
           // 把条目挪进隐藏分类同样需要隐藏门槛（反向：从隐藏挪出已由上面的 existing 拦住）
           if (body.hidden === true && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
+          // 换分类必须带新内容：分片是用旧分类的密钥加密的，只改 hidden 会变成解不开的条目
+          const nextHidden = typeof body.hidden === "boolean" ? body.hidden : old.hidden;
+          if (nextHidden !== old.hidden && typeof body.content !== "string")
+            return json({ error: "切换普通/隐藏分类需要重新提交内容" }, 400);
           const { meta, conflict } = await saveMemo(kv, id, body, keys);
           if (conflict) return json({ error: "冲突：已在别处修改，请刷新", current: meta }, 409);
           return json(meta);

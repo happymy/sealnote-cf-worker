@@ -41,6 +41,10 @@ const req = async (path, { method = "GET", token, hidden = false, body, headers:
 check("未登录访问 /api/memos → 401", (await req("/api/memos")).status === 401);
 check("错误密码 → 401", (await req("/api/login", { method: "POST", body: { user: env.AUTH_USER, password: "wrong" } })).status === 401);
 check("/api/login 用 GET → 405", (await req("/api/login")).status === 405);
+check(
+  "登录体过大 → 413",
+  (await req("/api/login", { method: "POST", body: { user: "a".repeat(5000), password: "x" } })).status === 413,
+);
 
 const login = await req("/api/login", { method: "POST", body: { user: env.AUTH_USER, password: env.AUTH_PASSWORD } });
 const token = login.data?.token;
@@ -75,6 +79,10 @@ check("普通登录备份隐藏分类 → 403", (await req("/api/backup?hidden=1
 check("普通登录恢复隐藏分类 → 403", (await req("/api/restore-backup?hidden=1", { method: "POST", token })).status === 403);
 check("带隐藏头读 hidden 条目 → 200", (await req("/api/memos/" + hidId, { token, hidden: true })).status === 200);
 check("hidden 条目不出现在普通列表", !(await req("/api/memos", { token })).data.some((m) => m.id === hidId));
+check(
+  "跨分类改 hidden 不带内容 → 400",
+  (await req("/api/memos/" + hidId, { method: "PUT", token, hidden: true, body: { hidden: false } })).status === 400,
+);
 
 // 5. 分享
 const share = await req("/api/memos/" + id + "/share", { method: "POST", token, body: { ttlDays: 1 } });
