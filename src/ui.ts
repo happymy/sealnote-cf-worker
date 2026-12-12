@@ -229,9 +229,12 @@ var baseline = null;
 var allMetas = [];
 var previewing = false;
 var libsLoaded = false;
-var token = sessionStorage.getItem("memoToken") || "";
+// 会话只活在这个页面的内存里：刷新、恢复标签页、重开浏览器都要重新登录
+var token = "";
 var normalKey = null;
 var hiddenKey = null;
+var hiddenPwRaw = "";
+var shareKeys = {};
 var pendingPinned = false;
 var pendingFavorite = false;
 var autosaveOff = false;
@@ -304,9 +307,6 @@ async function deriveKeyFromPassword(pw, saltStr) {
     { name: "PBKDF2", salt: new TextEncoder().encode(saltStr), iterations: 100000, hash: "SHA-256" },
     base, { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
 }
-async function importStored(rawB64url) {
-  return crypto.subtle.importKey("raw", b64urlToBytes(rawB64url), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
 async function encryptContent(text, key) {
   var iv = crypto.getRandomValues(new Uint8Array(12));
   var ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(text)));
@@ -351,10 +351,8 @@ async function doLogin() {
       body: JSON.stringify({ user: $("loginUser").value, password: $("loginPass").value }),
     });
     token = res.token;
-    sessionStorage.setItem("memoToken", token);
     var k = await deriveKeyFromPassword($("loginPass").value, "memo-normal-v1");
     normalKey = k;
-    sessionStorage.setItem("memoNormalKey", bytesToB64url(new Uint8Array(await crypto.subtle.exportKey("raw", k))));
     $("loginErr").textContent = "";
     showApp();
   } catch (e) { $("loginErr").textContent = e.message; }
@@ -365,8 +363,7 @@ async function doLogout() {
   // 注销前尽量落盘，避免未保存内容随密钥一起被清掉
   if (dirty()) await save(true);
   try { await api("/api/logout", { method: "POST" }); } catch (e) {}
-  sessionStorage.clear();
-  token = ""; normalKey = null; hiddenKey = null; currentId = null; currentMeta = null; baseline = null;
+  token = ""; normalKey = null; hiddenKey = null; hiddenPwRaw = ""; shareKeys = {}; currentId = null; currentMeta = null; baseline = null;
   document.body.classList.remove("editing");
   showLogin();
 }
@@ -379,7 +376,7 @@ function listUrl() {
 function listHeaders() {
   var h = { "Content-Type": "application/json" };
   // 隐藏模式：所有请求都带路径+密码（服务端只对 hidden 条目校验）
-  if (HIDDEN) { h["X-Memo-Path"] = HIDDEN_PATH; h["X-Hidden-Password"] = sessionStorage.getItem("memoHiddenPwRaw") || ""; }
+  if (HIDDEN) { h["X-Memo-Path"] = HIDDEN_PATH; h["X-Hidden-Password"] = hiddenPwRaw; }
   return h;
 }
 async function api(path, opts) {
@@ -479,7 +476,7 @@ async function loadList() {
     if (e.status === 401) { showLogin(); return; }
     if (HIDDEN && e.status === 403) {
       hiddenKey = null;
-      sessionStorage.removeItem("memoHiddenPwRaw");
+      hiddenPwRaw = "";
       showHiddenPw(e.message);
       return;
     }
@@ -731,7 +728,7 @@ $("shareBtn").onclick = function () {
   $("shareErr").textContent = "";
   var shared = currentMeta && currentMeta.share && new Date(currentMeta.share.expiresAt).getTime() > Date.now();
   if (shared) {
-    var k = sessionStorage.getItem("shareKey:" + currentMeta.share.token);
+    var k = shareKeys[currentMeta.share.token];
     showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, k || "");
     if (!k) $("shareErr").textContent = "本机没有该链接的密钥（在别的设备生成），点「生成链接」重新生成";
   } else {
@@ -747,9 +744,9 @@ $("shareCreate").onclick = async function () {
     if (!currentId) { toast("先保存再分享", "info"); return; }
     if (dirty()) await save(true);
     var active = currentMeta && currentMeta.share && new Date(currentMeta.share.expiresAt).getTime() > Date.now();
-    var haveKey = active && sessionStorage.getItem("shareKey:" + currentMeta.share.token);
+    var haveKey = active && shareKeys[currentMeta.share.token];
     if (active && haveKey) {
-      showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, sessionStorage.getItem("shareKey:" + currentMeta.share.token));
+      showShareResult(currentMeta.share.token, currentMeta.share.expiresAt, shareKeys[currentMeta.share.token]);
       return;
     }
     // 随机一次性密钥重新加密当前内容作为快照；服务端只见这份密文
@@ -757,7 +754,7 @@ $("shareCreate").onclick = async function () {
     var k = await crypto.subtle.importKey("raw", b64urlToBytes(rawKey), { name: "AES-GCM" }, false, ["encrypt"]);
     var body = { ttlDays: Number($("ttlDays").value) || 7, content: await encryptContent($("content").value, k), enc: "e2e" };
     var res = await api("/api/memos/" + encodeURIComponent(currentId) + "/share", { method: "POST", headers: listHeaders(), body: JSON.stringify(body) });
-    sessionStorage.setItem("shareKey:" + res.token, rawKey);
+    shareKeys[res.token] = rawKey;
     currentMeta.share = { token: res.token, expiresAt: res.expiresAt };
     showShareResult(res.token, res.expiresAt, rawKey);
     try { await navigator.clipboard.writeText($("shareLink").value); toast("链接已复制（单次密钥，仅解此条）", "success"); }
@@ -852,8 +849,7 @@ $("hiddenPwBtn").onclick = async function () {
   try {
     var k = await deriveKeyFromPassword(pw, "memo-hidden-v1");
     hiddenKey = k;
-    sessionStorage.setItem("memoHiddenKeyRaw", bytesToB64url(new Uint8Array(await crypto.subtle.exportKey("raw", k))));
-    sessionStorage.setItem("memoHiddenPwRaw", pw);
+    hiddenPwRaw = pw;
     showApp();
   } catch (e) { $("hiddenPwErr").textContent = e.message; }
 };
@@ -890,24 +886,15 @@ document.addEventListener("keydown", function (e) {
   }
 });
 
-// 关闭标签页即注销：token/密钥只存 sessionStorage，关页自动失效；
-// 刷新不丢会话（pagehide 对刷新也触发，不能用它删服务端 session）。
+// 会话只存内存：刷新、Ctrl+Shift+T 恢复标签页、重开浏览器都会回到登录页。
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(function () {});
 
 /* ---------- 启动 ---------- */
-(async function init() {
+(function init() {
   if (HIDDEN) { $("appTitle").textContent = "备忘录"; document.title = "备忘录（隐藏）"; }
-  if (token) {
-    try {
-      var nk = sessionStorage.getItem("memoNormalKey");
-      if (nk) normalKey = await importStored(nk);
-      var hk = sessionStorage.getItem("memoHiddenKeyRaw");
-      if (hk) hiddenKey = await importStored(hk);
-      showApp();
-    } catch (e) { showLogin(); }
-  } else {
-    showLogin();
-  }
+  // 清掉旧版本留在 sessionStorage 里的 token/密钥
+  sessionStorage.clear();
+  showLogin();
 })();
 </script>
 </body>

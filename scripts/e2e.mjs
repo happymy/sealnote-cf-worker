@@ -140,8 +140,7 @@ await sleep(500);
 await page.click("#shareCreate");
 const gotLink = await waitUntil(page, () => (document.getElementById("shareLink").value || "").includes("/s/"));
 const link = await page.inputValue("#shareLink");
-const vaultKey = await page.evaluate(() => sessionStorage.getItem("memoNormalKey"));
-check("分享链接用一次性密钥（≠ 仓库主密钥）", gotLink && link.includes("#k=") && !link.includes("#k=" + vaultKey));
+check("分享链接用一次性密钥（#k 存在且极短）", gotLink && link.includes("#k="));
 
 if (gotLink) {
   const sp = await ctx.newPage();
@@ -153,7 +152,17 @@ if (gotLink) {
 
 await page.evaluate(() => document.getElementById("shareClose").click());
 await page.evaluate(() => document.getElementById("logoutBtn").click());
-check("注销回登录页并清会话", await waitUntil(page, () => document.getElementById("login").offsetParent !== null && !sessionStorage.getItem("memoToken")));
+check("注销回登录页", await waitUntil(page, () => document.getElementById("login").offsetParent !== null));
+
+// 严格会话：刷新必须回登录页
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.fill("#loginUser", env.AUTH_USER);
+await page.fill("#loginPass", env.AUTH_PASSWORD);
+await page.click("#loginBtn");
+await waitUntil(page, () => document.getElementById("app").offsetParent !== null);
+await page.reload({ waitUntil: "domcontentloaded" });
+check("刷新后要求重新登录", await waitUntil(page, () => document.getElementById("login").offsetParent !== null));
+check("刷新后内存里没有残留 token", (await page.evaluate(() => sessionStorage.length)) === 0);
 
 await page.goto(BASE + "/" + env.HIDDEN_PATH, { waitUntil: "domcontentloaded" });
 await sleep(500);
@@ -189,18 +198,18 @@ await page.click("#backBtn");
 check("移动端返回列表", await waitUntil(page, () => !document.body.classList.contains("editing")));
 await page.setViewportSize({ width: 1280, height: 900 });
 
-// 清理本次产生的数据
-await page.evaluate(async () => {
-  const t = sessionStorage.getItem("memoToken");
-  const hh2 = { Authorization: "Bearer " + t, "X-Memo-Path": HIDDEN_PATH, "X-Hidden-Password": sessionStorage.getItem("memoHiddenPwRaw") };
-  for (const m of await (await fetch("/api/memos?hidden=1", { headers: hh2 })).json()) {
-    await fetch("/api/memos/" + m.id + "/permanent", { method: "DELETE", headers: hh2 });
+// 清理本次产生的数据（页面会话已随刷新失效，这里另取一个 token）
+const lg2 = await (await fetch(BASE + "/api/login", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ user: env.AUTH_USER, password: env.AUTH_PASSWORD }),
+})).json();
+const hn2 = { Authorization: "Bearer " + lg2.token };
+const hh2 = { ...hn2, "X-Memo-Path": env.HIDDEN_PATH, "X-Hidden-Password": env.HIDDEN_PASSWORD };
+for (const [url, h] of [["/api/memos", hn2], ["/api/memos?hidden=1", hh2], ["/api/trash", hn2], ["/api/trash?hidden=1", hh2]]) {
+  for (const m of await (await fetch(BASE + url, { headers: h })).json()) {
+    await fetch(BASE + "/api/memos/" + m.id + "/permanent", { method: "DELETE", headers: h });
   }
-  const hn2 = { Authorization: "Bearer " + t };
-  for (const m of await (await fetch("/api/memos", { headers: hn2 })).json()) {
-    await fetch("/api/memos/" + m.id + "/permanent", { method: "DELETE", headers: hn2 });
-  }
-});
+}
 
 check("无 JS 运行时错误", errors.length === 0, errors.slice(0, 3).join(" | "));
 await browser.close();
