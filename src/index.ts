@@ -1,4 +1,5 @@
 import { UI_HTML, SHARE_HTML, SW_JS, MANIFEST_JSON, ICON_SVG } from "./ui";
+import { FAVICON_ICO, ICON_180_PNG, ICON_192_PNG, ICON_512_PNG, ICON_512_MASK_PNG } from "./icons";
 import MARKED_JS from "./vendor/marked.txt";
 import PURIFY_JS from "./vendor/purify.txt";
 
@@ -175,6 +176,15 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 const htmlResponse = (body: string) =>
   new Response(body, { headers: { ...SECURITY_HEADERS, "Cache-Control": "no-store" } });
+
+// 位图图标在模块加载时解码一次，避免每个请求都 atob
+const ICON_FILES: Record<string, { body: Uint8Array; type: string }> = {
+  "/favicon.ico": { body: unb64(FAVICON_ICO), type: "image/x-icon" },
+  "/icon-180.png": { body: unb64(ICON_180_PNG), type: "image/png" },
+  "/icon-192.png": { body: unb64(ICON_192_PNG), type: "image/png" },
+  "/icon-512.png": { body: unb64(ICON_512_PNG), type: "image/png" },
+  "/icon-maskable.png": { body: unb64(ICON_512_MASK_PNG), type: "image/png" },
+};
 
 async function readMeta(kv: KVNamespace, id: string): Promise<MemoMeta | null> {
   return kv.get(metaKey(id), "json") as Promise<MemoMeta | null>;
@@ -507,9 +517,23 @@ export default {
       return new Response(SW_JS, {
         headers: { "Content-Type": "text/javascript", "X-Content-Type-Options": "nosniff" },
       });
+    const iconFile = ICON_FILES[path];
+    if (iconFile) {
+      return new Response(iconFile.body, {
+        headers: {
+          "Content-Type": iconFile.type,
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
     if (path === "/icon.svg")
       return new Response(ICON_SVG, {
-        headers: { "Content-Type": "image/svg+xml", "X-Content-Type-Options": "nosniff" },
+        headers: {
+          "Content-Type": "image/svg+xml",
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+        },
       });
     // 自托管 Markdown 依赖：不请求第三方 CDN
     if (path === "/vendor/marked.js" || path === "/vendor/purify.js") {

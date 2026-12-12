@@ -65,7 +65,12 @@ GET  /<HIDDEN_PATH>         隐藏分类入口
 GET  /s/{token}             分享只读页
 GET  /api/*                 JSON API
 GET  /manifest.webmanifest   PWA
-GET  /sw.js  /icon.svg      静态资源
+GET  /sw.js                  Service Worker
+GET  /favicon.ico            favicon（32×32）
+GET  /icon.svg               SVG 图标（源图）
+GET  /icon-180.png           apple-touch-icon
+GET  /icon-{192,512}.png     PWA 图标
+GET  /icon-maskable.png      PWA maskable 图标
 GET  /vendor/marked.js      自托管 Markdown 依赖（marked）
 GET  /vendor/purify.js      自托管 Markdown 依赖（DOMPurify）
 ```
@@ -114,6 +119,7 @@ npm run deploy                # 部署
 npm run dev      # 一个终端
 npm run check    # 安全边界回归：鉴权/隐藏门槛/类型与长度校验/非法 id/分享 token（37 项）
 npm run e2e      # 真实 Chromium 跑 UI 全流程（24 项）
+npm run icons    # 改了 ICON_SVG 后重新生成 favicon.ico 与各尺寸 PNG 到 src/icons.ts
 ```
 
 `scripts/api-check.mjs` 只发 HTTP 请求，覆盖：未登录 401、错误密码 401、登录体过大 413、`hidden`/`pinned` 传错类型 400、标题/标签超长 400、非 UUID id 与非法百分号编码 404、普通登录访问隐藏条目/列表/回收站/备份全部 403、分享 token 非 UUID 404、跨分类改 `hidden` 不带内容 400、登录点计数增减、假密码登录后数据与旧会话被清空。会创建并清理少量数据，同样只允许本地地址。**用例末尾会用 `MEMO_SALT` 登录，等于清空该实例的全部数据**（本地无所谓，别指向线上）。

@@ -9,6 +9,7 @@
     "predeploy": "node scripts/vendor.mjs",
     "deploy": "wrangler deploy",
     "e2e": "node scripts/e2e.mjs",
+    "icons": "node scripts/icons.mjs",
     "check": "node scripts/api-check.mjs"
   },
   "devDependencies": {

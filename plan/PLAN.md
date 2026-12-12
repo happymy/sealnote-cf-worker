@@ -72,7 +72,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 - **搜索**：标题/分类/标签即时过滤（客户端）。正文全文检索受 E2E 限制（服务端看不到明文）——未做。
 - **导出/导入**：全量导出 JSON（客户端解密后导出明文）；导入 JSON 追加（重新 E2E 加密）。
 - **WebDAV 备份**：`POST /api/backup` 推送 `memo-v2-latest.json`（普通）/ `memo-v2-hidden.json`（隐藏，需隐藏头）；`POST /api/restore-backup` 拉回追加导入（导入到当前分类，不信任文件里的 hidden）。需配置 WEBDAV_*，单文件上限 60 MiB。
-- **PWA**：manifest + service worker。SW 只缓存应用外壳（`/`、`/icon.svg`、`/manifest.webmanifest`、`/vendor/*`），API、分享页与隐藏分类入口一律走网络——避免缓存膨胀与串页。
+- **PWA**：manifest + service worker。SW 只缓存应用外壳（`/`、`/icon.svg`、`/icon-192.png`、`/favicon.ico`、`/manifest.webmanifest`、`/vendor/*`），API、分享页与隐藏分类入口一律走网络——避免缓存膨胀与串页。
 - **自动保存**：编辑停顿 2s 自动 PUT；带 baseUpdatedAt 乐观锁，冲突 409 提示刷新。
 
 ### API
@@ -97,7 +97,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 
 写入边界：正文 20 MiB、标题 300 字、分类 64 字、标签 20 个×40 字；`hidden`/`pinned`/`favorite` 必须布尔，否则 400（防 `index:memos` 被撑爆）。
 
-页面：`/` 主应用；`/<HIDDEN_PATH>` 隐藏模式；`/s/{token}` 分享只读页；`/manifest.webmanifest`、`/sw.js`、`/icon.svg` PWA。
+页面：`/` 主应用；`/<HIDDEN_PATH>` 隐藏模式；`/s/{token}` 分享只读页；`/manifest.webmanifest`、`/sw.js`、`/icon.svg`、`/icon-{180,192,512}.png`、`/icon-maskable.png`、`/favicon.ico` PWA 与图标。
 
 ### 安全基线（2026-12-12 全面审计）
 
@@ -120,6 +120,7 @@ node scripts/setup.mjs   # 生成/补全 .env 机密变量并推送线上 secret
 npm run dev              # 本地开发（读 .env）
 npm run check            # API 安全边界回归（37 项）
 npm run e2e              # UI 回归（真实 Chromium，24 项）
+npm run icons            # 从 ICON_SVG 重生成 src/icons.ts（favicon + PWA 位图）
 npm run deploy           # 部署
 ```
 
@@ -187,8 +188,10 @@ memoV2-cf-worker/
 ├── wrangler.jsonc         # Worker 配置 + KV 绑定 + secrets.required
 ├── .env                   # 全部变量与机密（gitignore；.env.example 为模板）
 ├── scripts/
-│   └── setup.mjs          # 生成/补全 .env + 推送线上 secret
+│   ├── setup.mjs          # 生成/补全 .env + 推送线上 secret
+│   └── icons.mjs          # ICON_SVG → src/icons.ts（favicon 与 PWA 位图）
 └── src/
     ├── index.ts           # Worker：路由、索引、分片读写、E2E 兼容、分享、回收站、版本、备份
-    └── ui.ts              # UI_HTML / SHARE_HTML / SW_JS / MANIFEST_JSON / ICON_SVG
+    ├── ui.ts              # UI_HTML / SHARE_HTML / SW_JS / MANIFEST_JSON / ICON_SVG
+    └── icons.ts           # 生成物：favicon.ico 与各尺寸 PNG（base64）
 ```

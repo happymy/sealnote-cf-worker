@@ -4,6 +4,9 @@ export const UI_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+<link rel="icon" href="/favicon.ico" sizes="32x32" />
+<link rel="apple-touch-icon" href="/icon-180.png" />
 <meta name="theme-color" content="#0d1117" />
 <title>备忘录</title>
 <style>
@@ -943,6 +946,8 @@ export const SHARE_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="theme-color" content="#0d1117" />
+<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="/icon-180.png" />
 <title>分享的备忘录</title>
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--border:#21262d;--border2:#30363d;--fg:#e6edf3;--muted:#8b949e;--green:#3fb950;--blue:#58a6ff;--red:#f85149;}
@@ -1030,9 +1035,9 @@ function loadScript(url, cb) {
 </body>
 </html>`;
 
-export const SW_JS = `var CACHE = "memo-v2-v3";
+export const SW_JS = `var CACHE = "memo-v2-v4";
 self.addEventListener("install", function (e) {
-  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(["/", "/icon.svg"]); }).then(function () { return self.skipWaiting(); }));
+  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(["/", "/icon.svg", "/icon-192.png", "/favicon.ico"]); }).then(function () { return self.skipWaiting(); }));
 });
 self.addEventListener("activate", function (e) {
   e.waitUntil(caches.keys().then(function (keys) {
@@ -1045,7 +1050,7 @@ self.addEventListener("fetch", function (e) {
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   // 只缓存静态外壳：接口、分享页、隐藏分类入口一律走网络，避免缓存膨胀与串页
-  if (!/^\/($|icon\.svg$|manifest\.webmanifest$|vendor\/)/.test(url.pathname)) return;
+  if (!/^\/($|icon\.svg$|favicon\.ico$|icon-(180|192|512)\.png$|icon-maskable\.png$|manifest\.webmanifest$|vendor\/)/.test(url.pathname)) return;
   e.respondWith(
     fetch(req).then(function (res) {
       var copy = res.clone();
@@ -1064,7 +1069,12 @@ export const MANIFEST_JSON = JSON.stringify({
   display: "standalone",
   theme_color: "#0d1117",
   background_color: "#0d1117",
-  icons: [{ src: "/icon.svg", sizes: "any", type: "image/svg+xml" }],
+  icons: [
+    { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+    { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+    { src: "/icon-maskable.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+    { src: "/icon.svg", sizes: "any", type: "image/svg+xml" },
+  ],
 });
 
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="8" fill="#0d1117"/><path d="M18 16h28v32H18z" fill="#161b22" stroke="#3fb950" stroke-width="2"/><path d="M24 26h16M24 34h16M24 42h10" stroke="#3fb950" stroke-width="3" stroke-linecap="round"/></svg>`;
