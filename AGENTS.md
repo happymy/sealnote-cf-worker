@@ -19,5 +19,8 @@
 ```bash
 node scripts/setup.mjs   # 生成/补全 .env 机密变量并推送线上 secret
 npm run dev              # 本地开发（读 .env）
+npm run e2e              # 端到端回归（真实 Chromium，需 dev 正在跑；会清空本地数据）
 npm run deploy           # 部署（KV 绑定 MEMO_KV，自定义域名见 wrangler.jsonc）
 ```
+
+脚本：`scripts/setup.mjs`（变量）、`scripts/vendor.mjs`（内联 marked/DOMPurify 到 src/vendor）、`scripts/e2e.mjs`（UI 回归，拒绝非本地 BASE）。

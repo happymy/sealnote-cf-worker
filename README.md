@@ -103,6 +103,15 @@ npm run deploy                # 部署
 
 改线上配置 = 改 `.env` → `node scripts/setup.mjs` → `npm run deploy`。**不要**直接 `wrangler secret put`，否则 `.env` 与线上会不一致。
 
+### 本地验证
+
+```bash
+npm run dev      # 一个终端
+npm run e2e      # 另一个终端：真实 Chromium 跑 22 项断言
+```
+
+`scripts/e2e.mjs` 覆盖登录、新建、自动保存、Markdown 渲染、切换条目、分享与只读页解密、注销、隐藏分类、移动端布局。**它会永久删除目标实例的所有备忘录**，因此只允许本地地址；`BASE` 指向别处需显式设 `E2E_ALLOW_DESTRUCTIVE=1`。浏览器缺失时用 `CHROME_EXE` 指定。
+
 ## 主要 API
 
 | 方法 | 路径 | 鉴权 | 说明 |
