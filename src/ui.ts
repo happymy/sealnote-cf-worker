@@ -9,7 +9,11 @@ export const UI_HTML = `<!doctype html>
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--input:#010409;--border:#21262d;--border2:#30363d;--fg:#e6edf3;--muted:#8b949e;--green:#3fb950;--blue:#58a6ff;--amber:#d29922;--red:#f85149;}
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);font-size:14px}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);font-size:14px;--mlh:0px}
+body.ml-on{--mlh:26px;padding-top:var(--mlh)}
+#mlBar{position:fixed;top:0;left:0;right:0;height:26px;z-index:60;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;font-family:ui-monospace,Consolas,monospace;color:#0d1117;letter-spacing:.01em}
+#mlBar.ok{background:var(--green)}
+#mlBar.warn{background:var(--red)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 ::selection{background:rgba(63,185,80,.3)}
 *{scrollbar-width:thin;scrollbar-color:var(--border2) transparent}
@@ -18,7 +22,7 @@ body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;backgrou
 input,textarea{caret-color:var(--green)}
 input:-webkit-autofill{-webkit-box-shadow:0 0 0 30px var(--input) inset;-webkit-text-fill-color:var(--fg);caret-color:var(--fg);transition:background-color 9999s}
 :focus-visible{outline:1px solid var(--green);outline-offset:1px}
-header{display:flex;align-items:center;gap:10px;height:48px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+header{display:flex;align-items:center;gap:10px;height:48px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:var(--mlh);z-index:20}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
 header h1{font-size:15px;margin:0;font-weight:600}
 .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--amber);border:1px solid rgba(210,153,34,.45);border-radius:3px;padding:2px 7px}
@@ -34,7 +38,7 @@ header h1{font-size:15px;margin:0;font-weight:600}
 .btn.danger{color:var(--red);border-color:rgba(248,81,73,.45)}
 .btn.danger:hover{background:rgba(248,81,73,.1)}
 .btn:disabled{opacity:.5;cursor:default}
-.app{display:grid;grid-template-columns:300px 1fr;height:calc(100vh - 48px)}
+.app{display:grid;grid-template-columns:300px 1fr;height:calc(100vh - 48px - var(--mlh))}
 #sidebar{background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
 .searchwrap{display:flex;align-items:center;gap:7px;padding:10px;border-bottom:1px solid var(--border);color:var(--muted)}
 .searchwrap input{flex:1;background:var(--input);border:1px solid var(--border);border-radius:3px;color:var(--fg);padding:7px 9px;font-size:13px;min-width:0}
@@ -92,16 +96,18 @@ header h1{font-size:15px;margin:0;font-weight:600}
 .modal-head{display:flex;align-items:center;justify-content:space-between;font-weight:600}
 #shareLink{width:100%;background:var(--input);border:1px solid var(--border);border-radius:3px;color:var(--fg);padding:8px;font-size:12px;font-family:ui-monospace,Consolas,monospace}
 @media(max-width:720px){
-  .app{grid-template-columns:1fr;height:auto;min-height:calc(100vh - 48px)}
+  .app{grid-template-columns:1fr;height:auto;min-height:calc(100vh - 48px - var(--mlh))}
   body:not(.editing) #editorPane{display:none}
   body.editing #sidebar{display:none}
   #backBtn{display:none}
   body.editing #backBtn{display:inline-flex}
-  #editorPane{min-height:calc(100vh - 48px)}
+  #editorPane{min-height:calc(100vh - 48px - var(--mlh))}
 }
 </style>
 </head>
 <body>
+
+<div id="mlBar" style="display:none"></div>
 
 <div id="login" class="center" style="display:none">
   <div class="card">
@@ -151,10 +157,10 @@ header h1{font-size:15px;margin:0;font-weight:600}
   </aside>
 
   <main id="editorPane">
-    <input id="title" placeholder="标题" />
+    <input id="title" placeholder="标题" maxlength="300" />
     <div class="metarow">
-      <label class="field"><span class="flabel">分类</span><input id="category" /></label>
-      <label class="field"><span class="flabel">标签</span><input id="tags" placeholder="逗号分隔" /></label>
+      <label class="field"><span class="flabel">分类</span><input id="category" maxlength="64" /></label>
+      <label class="field"><span class="flabel">标签</span><input id="tags" placeholder="逗号分隔" maxlength="800" /></label>
     </div>
     <div class="toolrow">
       <button id="pinBtn" class="iconbtn" title="置顶" aria-pressed="false"></button>
@@ -328,7 +334,7 @@ function hideAll() {
   $("hdr").style.display = "none";
   $("app").style.display = "none";
 }
-function showLogin() { hideAll(); $("login").style.display = "flex"; }
+function showLogin() { stopSessions(); hideAll(); $("login").style.display = "flex"; }
 function showHiddenPw(errMsg) {
   hideAll();
   $("hiddenPw").style.display = "flex";
@@ -341,6 +347,35 @@ function showApp() {
   $("app").style.display = "grid";
   loadList();
 }
+
+/* ---------- 登录点横条（不可关闭） ---------- */
+var sessionsTimer = null;
+async function refreshSessions() {
+  if (!token) return;
+  try {
+    var r = await api("/api/sessions", { headers: listHeaders() });
+    var n = (r && r.count) || 1;
+    var bar = $("mlBar");
+    bar.textContent = n > 1 ? "⚠ 当前 " + n + " 个登录点（非本人操作请立即注销）" : "当前 1 个登录点";
+    bar.className = n > 1 ? "warn" : "ok";
+    bar.style.display = "";
+    document.body.classList.add("ml-on");
+  } catch (e) {
+    if (e.status === 401) showLogin();
+  }
+}
+function startSessions() {
+  stopSessions();
+  refreshSessions();
+  sessionsTimer = setInterval(refreshSessions, 30000);
+}
+function stopSessions() {
+  if (sessionsTimer) { clearInterval(sessionsTimer); sessionsTimer = null; }
+  var bar = $("mlBar");
+  if (bar) bar.style.display = "none";
+  document.body.classList.remove("ml-on");
+}
+document.addEventListener("visibilitychange", function () { if (!document.hidden) refreshSessions(); });
 
 async function doLogin() {
   var btn = $("loginBtn");
@@ -355,6 +390,7 @@ async function doLogin() {
     normalKey = k;
     $("loginErr").textContent = "";
     showApp();
+    startSessions();
   } catch (e) { $("loginErr").textContent = e.message; }
   btn.disabled = false; btn.textContent = "登录";
 }
@@ -552,7 +588,8 @@ async function openMemo(id) {
 }
 
 function parseTags(s) {
-  return s.split(/[,，]/).map(function (t) { return t.trim(); }).filter(Boolean);
+  // 与服务端 LIMITS 对齐：最多 20 个、每个 40 字
+  return s.split(/[,，]/).map(function (t) { return t.trim(); }).filter(Boolean).slice(0, 20).map(function (t) { return t.slice(0, 40); });
 }
 
 async function save(silent) {
@@ -821,7 +858,7 @@ importInput.onchange = async function () {
     var key = HIDDEN ? hiddenKey : normalKey;
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
-      var body = { title: item.title || "", content: item.content || "", category: item.category || "", tags: item.tags || [], pinned: !!item.pinned, favorite: !!item.favorite, hidden: !!item.hidden };
+      var body = { title: item.title || "", content: item.content || "", category: item.category || "", tags: item.tags || [], pinned: !!item.pinned, favorite: !!item.favorite, hidden: HIDDEN };
       if (key) { body.content = await encryptContent(item.content || "", key); body.enc = "e2e"; }
       await api("/api/memos", { method: "POST", headers: listHeaders(), body: JSON.stringify(body) });
     }
@@ -832,12 +869,12 @@ importInput.onchange = async function () {
 };
 $("backupBtn").onclick = async function () {
   setSaveState("备份中…");
-  try { var r = await api("/api/backup", { method: "POST" }); toast("已备份 " + r.count + " 条到 WebDAV", "success"); setSaveState(""); }
+  try { var r = await api(HIDDEN ? "/api/backup?hidden=1" : "/api/backup", { method: "POST" }); toast("已备份 " + r.count + " 条到 WebDAV", "success"); setSaveState(""); }
   catch (e) { toast("备份失败：" + e.message, "error"); setSaveState(""); }
 };
 $("restoreBackupBtn").onclick = async function () {
   if (!confirm("从 WebDAV 备份恢复？（追加导入，不删除现有）")) return;
-  try { var r = await api("/api/restore-backup", { method: "POST" }); toast("已从备份导入 " + r.imported + " 条", "success"); loadList(); }
+  try { var r = await api(HIDDEN ? "/api/restore-backup?hidden=1" : "/api/restore-backup", { method: "POST" }); toast("已从备份导入 " + r.imported + " 条", "success"); loadList(); }
   catch (e) { toast("恢复失败：" + e.message, "error"); }
 };
 
@@ -993,7 +1030,7 @@ function loadScript(url, cb) {
 </body>
 </html>`;
 
-export const SW_JS = `var CACHE = "memo-v2-v2";
+export const SW_JS = `var CACHE = "memo-v2-v3";
 self.addEventListener("install", function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(["/", "/icon.svg"]); }).then(function () { return self.skipWaiting(); }));
 });
@@ -1007,7 +1044,8 @@ self.addEventListener("fetch", function (e) {
   if (req.method !== "GET") return;
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/")) return;
+  // 只缓存静态外壳：接口、分享页、隐藏分类入口一律走网络，避免缓存膨胀与串页
+  if (!/^\/($|icon\.svg$|manifest\.webmanifest$|vendor\/)/.test(url.pathname)) return;
   e.respondWith(
     fetch(req).then(function (res) {
       var copy = res.clone();

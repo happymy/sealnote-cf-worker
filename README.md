@@ -31,8 +31,10 @@
 - **密钥不进日志**：`#k` 在 fragment 里，浏览器不会把它放进 HTTP 请求，因此 Worker 日志、Cloudflare 日志、CDN 的 Referer 都看不到。分享页解密成功后还会把 `#k` 从地址栏抹掉。
 - **隐藏分类双门槛**：入口路径 `/ <HIDDEN_PATH>` + 密码。命中隐藏条目时，**读、改、删、分享、回收站**全部要求 `X-Memo-Path` + `X-Hidden-Password`（常量时间比较），普通登录无法越界。
 - **防爆破**：同一 IP 5 分钟内 10 次登录失败后返回 429（成功即清零）。
+- **多端同时登录**：同一账号可在多处登录，页面顶部常驻横条显示当前登录点数（1 个绿色，多个红色，不可关闭），每 30 秒与页面切回时刷新。点数按 `IP + UA` 指纹合并、只算最近 10 分钟有请求的会话，所以刷新产生的旧会话不会把数字顶上去。
+- **假密码（`MEMO_SALT`）**：用一个伪装成"加密盐"的变量存放。用它登录与正常登录表现完全一致（同样拿 token、同样进入列表），但服务端会先销毁全部条目、分享与其它会话，再发新会话——对使用者而言就像账号被重置回初始状态。不提示、不可撤销。
 - **会话**：token 为双 UUID（约 244 位熵）；服务端 KV 30 天自动过期；客户端 **只存在页面内存里**——刷新、Ctrl+Shift+T 恢复标签页、重开浏览器、关标签页都要重新登录。代价是每次 F5 需重新输密码。
-- **安全响应头**：`Content-Security-Policy`（脚本只允许 self 与 Cloudflare 边缘注入的 Insights 域名，无任何第三方 CDN）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`（跨域只发 origin）、`Cache-Control: no-store`（API 永不被缓存）、`frame-ancestors 'none'`（禁止被嵌入）。
+- **安全响应头**：`Content-Security-Policy`（脚本只允许 self 与 Cloudflare 边缘注入的 Insights 域名，无任何第三方 CDN；`img-src` 只允许 self 与 data:，`base-uri`/`form-action` 锁 self）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`（跨域只发 origin）、`Cache-Control: no-store`（API 与页面永不被缓存）、`frame-ancestors 'none'`（禁止被嵌入）、`Permissions-Policy`（关掉定位/摄像头/麦克风等）、`Cross-Origin-Opener-Policy`/`Cross-Origin-Resource-Policy: same-origin`。
 - **渲染**：所有用户内容走 `textContent`；Markdown 预览经 `marked` + `DOMPurify` 清洗，两个库由 Worker 自托管（`/vendor/*`）——**页面不向任何第三方发请求**。
 
 ### 不收集什么
@@ -50,6 +52,8 @@
 - **分享**：免登录只读链接，可选 1–365 天，可撤销，过期返回 410。
 - **数据自由**：JSON 导出/导入（**导出的正文为解密后明文**，请自行保管）；可选 WebDAV 备份（密文原样上传，密钥不上传）。
 - **PWA**：可安装，离线打开外壳（内容仍需联网与登录）。
+- **登录点横条**：页面顶部常驻，显示当前登录点数，多端在线时变红提醒（不可关闭）。
+- **假密码**：用一个像加密盐的变量存另一套密码，输入即静默销毁全部条目，表现等同首次登录。
 
 ## 架构
 
@@ -99,6 +103,7 @@ npm run deploy                # 部署
 | `HIDDEN_PATH` | 隐藏分类入口路径段 |
 | `HIDDEN_PASSWORD` | 隐藏分类密码（同时派生其加密密钥） |
 | `MEMO_KEY` | 旧格式（服务端加密）条目用的 32 字节密钥 |
+| `MEMO_SALT` | 伪装成加密盐：实为**假密码**，用该密码登录会销毁全部条目。生成自 `setup.mjs`，须与 `AUTH_PASSWORD` 不同 |
 | `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS` | 可选备份目标，留空则关闭 |
 
 改线上配置 = 改 `.env` → `node scripts/setup.mjs` → `npm run deploy`。**不要**直接 `wrangler secret put`，否则 `.env` 与线上会不一致。
@@ -107,10 +112,13 @@ npm run deploy                # 部署
 
 ```bash
 npm run dev      # 一个终端
-npm run e2e      # 另一个终端：真实 Chromium 跑 22 项断言
+npm run check    # 安全边界回归：鉴权/隐藏门槛/类型与长度校验/非法 id/分享 token（34 项）
+npm run e2e      # 真实 Chromium 跑 UI 全流程（24 项）
 ```
 
-`scripts/e2e.mjs` 覆盖登录、新建、自动保存、Markdown 渲染、切换条目、分享与只读页解密、注销、隐藏分类、移动端布局。**它会永久删除目标实例的所有备忘录**，因此只允许本地地址；`BASE` 指向别处需显式设 `E2E_ALLOW_DESTRUCTIVE=1`。浏览器缺失时用 `CHROME_EXE` 指定。
+`scripts/api-check.mjs` 只发 HTTP 请求，覆盖：未登录 401、错误密码 401、`hidden`/`pinned` 传错类型 400、标题/标签超长 400、非 UUID id 与非法百分号编码 404、普通登录访问隐藏条目/列表/回收站/备份全部 403、分享 token 非 UUID 404、登录点计数增减、假密码登录后数据与旧会话被清空。会创建并清理少量数据，同样只允许本地地址。**用例末尾会用 `MEMO_SALT` 登录，等于清空该实例的全部数据**（本地无所谓，别指向线上）。
+
+`scripts/e2e.mjs` 覆盖登录、新建、自动保存、Markdown 渲染、切换条目、分享与只读页解密、注销、刷新回登录页、隐藏分类、移动端布局。**它会永久删除目标实例的所有备忘录**，因此只允许本地地址；`BASE` 指向别处需显式设 `E2E_ALLOW_DESTRUCTIVE=1`。浏览器缺失时用 `CHROME_EXE` 指定。
 
 ## 主要 API
 
@@ -118,6 +126,7 @@ npm run e2e      # 另一个终端：真实 Chromium 跑 22 项断言
 |---|---|---|---|
 | POST | `/api/login` | — | `{user,password}` → `{token,expiresAt}`；同 IP 限流 |
 | POST | `/api/logout` | Bearer | 删除服务端会话 |
+| GET | `/api/sessions` | Bearer | 当前未过期的登录点数 `{count}` |
 | GET | `/api/memos` | Bearer | 列表；`?hidden=1` 需隐藏头 |
 | POST | `/api/memos` | Bearer | 新建（`hidden:true` 需隐藏头） |
 | GET/PUT/DELETE | `/api/memos/{id}` | Bearer | 读取/更新/软删除；隐藏条目需隐藏头 |
@@ -127,18 +136,22 @@ npm run e2e      # 另一个终端：真实 Chromium 跑 22 项断言
 | POST/DELETE | `/api/memos/{id}/share` | Bearer | 创建/撤销分享 |
 | GET | `/api/share/{token}` | — | 分享内容（免登录，过期 410） |
 | GET | `/api/trash` | Bearer | 回收站（`?hidden=1` 需隐藏头） |
-| POST | `/api/backup`、`/api/restore-backup` | Bearer | WebDAV 备份/恢复 |
+| POST | `/api/backup`、`/api/restore-backup` | Bearer | WebDAV 备份/恢复；`?hidden=1` 需隐藏头，普通与隐藏分类分文件存放 |
 
 更新用 `baseUpdatedAt` 做乐观锁，冲突返回 409 并附最新元数据。
+
+写入边界（服务端强制，`src/index.ts` 的 `LIMITS`）：正文上传字符串 ≤ 20 MiB（E2E 加密后是 base64，约对应 15 MiB 明文），标题 ≤ 300 字，分类 ≤ 64 字，标签 ≤ 20 个、每个 ≤ 40 字；`hidden`/`pinned`/`favorite` 必须是布尔值，否则 400。这是为了防止超长字段把 `index:memos`（KV 单值 25 MiB）写满导致所有写入失败。
 
 ## 已知限制
 
 - **标题/分类/标签明文**（见上），务必把敏感信息写进正文。
 - **索引读改写无锁**：多端同时写可能丢一次索引更新（单用户场景可接受；升级路径是 Durable Object）。
 - **导出/导入是明文**：导出的 JSON 里正文是解密后的文本。
-- **备份是密文**：WebDAV 上只有密文分片，但没有恢复工具就只是归档；恢复走 `/api/restore-backup`。
+- **备份是密文**：WebDAV 上只有密文分片，但没有恢复工具就只是归档；恢复走 `/api/restore-backup`。备份按分类分文件（`memo-v2-latest.json` / `memo-v2-hidden.json`），隐藏分类那份必须有隐藏密码才能备份或恢复。
+- **Markdown 不显示外链图片**：CSP 的 `img-src` 只允许 `self` 与 `data:`，`![](https://…)` 会被浏览器拦下（显示破图）。这是为了守住“渲染时不向任何第三方发请求”。
 - **刷新要重新登录**：会话与密钥只存内存，F5、恢复标签页、重开浏览器都会回到登录页（自动保存已落盘，内容不丢；但刷新瞬间未保存的按键会丢）。
-- **服务端会话残留**：关闭标签页后服务端 session 条目仍保留至 30 天自然过期，但 token 已随内存销毁，无法再被使用。
+- **登录点数是近似值**：按 `IP + UA` 指纹合并、只算最近 10 分钟有请求的会话。同一 WiFi 下同型号同浏览器（UA 相同）会被并成一个点，属漏报；关掉页面后要等 10 分钟才从计数里消失，属误报。
+- **假密码不可误触**：`MEMO_SALT` 一旦被输入就会真删全部条目（仅 WebDAV 备份可救）。它故意与正常登录无法区分，所以没有二次确认。
 - **不做**：多用户、附件/图片存储、密钥轮换与恢复码、公开 API。换登录密码后旧条目需重新保存一次才能用新密钥加密。
 
 ## 许可

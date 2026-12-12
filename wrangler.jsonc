@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   "secrets": {
-    "required": ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD", "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"]
+    "required": ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD", "MEMO_SALT", "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"]
   },
   "routes": [
     {

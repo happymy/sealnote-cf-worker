@@ -5,6 +5,7 @@
 // - AUTH_USER：登录账号（默认 admin，存 .env/secret）
 // - AUTH_PASSWORD：登录密码（账号 = AUTH_USER）
 // - HIDDEN_PASSWORD：隐藏分类密码，参与隐藏分类加密
+// - MEMO_SALT：伪装成加密盐，实际是「假密码」——用它登录会销毁全部条目且无任何提示
 // 已存在的值不覆盖。
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { execSync } from "node:child_process";
@@ -49,12 +50,18 @@ for (const k of ["WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"]) {
   if (!(k in env)) { env[k] = ""; changed = true; }
 }
 
+if (!env.MEMO_SALT || env.MEMO_SALT === env.AUTH_PASSWORD) {
+  env.MEMO_SALT = randomBytes(12).toString("base64url");
+  changed = true;
+  console.log("已生成 MEMO_SALT（伪装成加密盐的假密码：用它登录会销毁全部条目，见 .env）");
+}
+
 if (changed) {
   writeFileSync(envPath, Object.entries(env).map(([k, v]) => `${k}="${v}"`).join("\n") + "\n");
   console.log("已写入 " + envPath);
 }
 
-const names = ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD", "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"];
+const names = ["AUTH_USER", "MEMO_KEY", "HIDDEN_PATH", "AUTH_PASSWORD", "HIDDEN_PASSWORD", "MEMO_SALT", "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS"];
 for (const name of names) {
   console.log("推送 secret " + name + " …");
   execSync(`npx wrangler secret put ${name}`, { input: env[name] + "\n", stdio: ["pipe", "inherit", "inherit"] });

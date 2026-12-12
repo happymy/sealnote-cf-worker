@@ -7,7 +7,8 @@
     "dev": "wrangler dev",
     "predeploy": "node scripts/vendor.mjs",
     "deploy": "wrangler deploy",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs",
+    "check": "node scripts/api-check.mjs"
   },
   "devDependencies": {
     "dompurify": "^3.5.1",

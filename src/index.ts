@@ -9,6 +9,7 @@ export interface Env {
   AUTH_USER?: string; // 登录账号（secret/.env）
   AUTH_PASSWORD?: string; // 登录密码（secret/.env）
   HIDDEN_PASSWORD?: string; // 隐藏分类密码（secret/.env）
+  MEMO_SALT?: string; // 伪装成加密盐：实为假密码，命中即销毁全部条目（secret/.env）
   WEBDAV_URL?: string; // WebDAV 备份地址（.env，可选）
   WEBDAV_USER?: string;
   WEBDAV_PASS?: string;
@@ -22,6 +23,12 @@ const TRASH_TTL_MS = 30 * 24 * 3600 * 1000;
 const PREV_MAX_BYTES = 20 * 1024 * 1024; // 超过此大小不做版本快照
 
 type Enc = "e2e" | "server"; // e2e=客户端加密（content 为 base64 密文），server=服务端加密，缺省=明文
+
+interface Session {
+  expiresAt: string;
+  lastSeen?: string; // 登录点计数用：最近一次带 token 的请求（节流写）
+  fp?: string; // 设备指纹（IP + UA 的哈希），用于把同一浏览器的多个会话算作一个"点"
+}
 
 interface MemoMeta {
   id: string;
@@ -101,15 +108,45 @@ type Keys = { normal: CryptoKey | null; hidden: CryptoKey | null };
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// 单条上限：防超长字段把 index:memos（KV 单值 25 MiB）写满导致全部写入失败
+const LIMITS = { content: 20 << 20, title: 300, category: 64, tag: 40, tags: 20 };
+const MAX_IMPORT_ITEMS = 500;
+const MAX_IMPORT_BYTES = 28 << 20; // base64 相比原始字节有 4/3 膨胀
+
+// 返回错误文案或 null。类型错误一律拒绝，避免 "true"/数字混进 meta
+function checkBody(body: Record<string, unknown>): string | null {
+  if (body.title !== undefined && (typeof body.title !== "string" || body.title.length > LIMITS.title))
+    return `标题最多 ${LIMITS.title} 字`;
+  if (body.category !== undefined && (typeof body.category !== "string" || body.category.length > LIMITS.category))
+    return `分类最多 ${LIMITS.category} 字`;
+  if (body.tags !== undefined) {
+    if (!Array.isArray(body.tags) || body.tags.length > LIMITS.tags) return `标签最多 ${LIMITS.tags} 个`;
+    if (body.tags.some((t) => typeof t !== "string" || t.length > LIMITS.tag))
+      return `每个标签最多 ${LIMITS.tag} 字`;
+  }
+  if (body.content !== undefined && (typeof body.content !== "string" || body.content.length > LIMITS.content))
+    return "内容过大";
+  for (const k of ["hidden", "pinned", "favorite"] as const) {
+    if (body[k] !== undefined && typeof body[k] !== "boolean") return `${k} 必须是布尔值`;
+  }
+  if (body.enc !== undefined && body.enc !== "e2e" && body.enc !== "server") return "enc 非法";
+  if (body.baseUpdatedAt !== undefined && typeof body.baseUpdatedAt !== "string") return "baseUpdatedAt 非法";
+  return null;
+}
+
 // 隐藏分类的二次门槛：路径段 + 密码（均为 secret）。仅针对 hidden 条目生效。
 function hiddenDenied(request: Request, env: Env): boolean {
   return (
-    request.headers.get("X-Memo-Path") !== env.HIDDEN_PATH ||
+    !safeEqual(request.headers.get("X-Memo-Path"), env.HIDDEN_PATH) ||
     !safeEqual(request.headers.get("X-Hidden-Password"), env.HIDDEN_PASSWORD)
   );
 }
@@ -126,11 +163,16 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Content-Type": "text/html; charset=utf-8",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
+  // img-src 只允许 self/data：Markdown 里的外链图片会被拦，避免渲染时向第三方发请求（IP/追踪）
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  "Permissions-Policy": "geolocation=(), camera=(), microphone=(), payment=(), usb=()",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
 
-const htmlResponse = (body: string) => new Response(body, { headers: SECURITY_HEADERS });
+const htmlResponse = (body: string) =>
+  new Response(body, { headers: { ...SECURITY_HEADERS, "Cache-Control": "no-store" } });
 
 async function readMeta(kv: KVNamespace, id: string): Promise<MemoMeta | null> {
   return kv.get(metaKey(id), "json") as Promise<MemoMeta | null>;
@@ -153,6 +195,61 @@ async function writeIndex(kv: KVNamespace, metas: MemoMeta[]): Promise<void> {
   await kv.put(INDEX_KEY, JSON.stringify(metas));
 }
 
+async function listKeys(kv: KVNamespace, prefix: string): Promise<string[]> {
+  const names: string[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await kv.list({ prefix, cursor });
+    for (const k of page.keys) names.push(k.name);
+    if (page.list_complete) break;
+    cursor = page.cursor;
+  }
+  return names;
+}
+
+// 活跃登录点数：同一 IP + UA 的多个会话算一个点，只数最近 10 分钟内有过请求的
+async function countSessions(kv: KVNamespace): Promise<number> {
+  const names = await listKeys(kv, "session:");
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  const seen = new Set<string>();
+  for (let i = 0; i < names.length; i += 20) {
+    const batch = names.slice(i, i + 20);
+    const vals = await Promise.all(batch.map((n) => kv.get(n, "json") as Promise<Session | null>));
+    vals.forEach((v, j) => {
+      if (!v || new Date(v.expiresAt).getTime() < Date.now()) return;
+      if (!v.lastSeen || new Date(v.lastSeen).getTime() <= cutoff) return;
+      seen.add(v.fp || batch[j]);
+    });
+  }
+  return seen.size;
+}
+
+// 设备指纹：只用来合并同一浏览器的会话，不落库、不含可还原的身份信息
+async function sessionFp(request: Request): Promise<string> {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "";
+  const ua = request.headers.get("User-Agent") ?? "";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ip + "\n" + ua));
+  return b64(new Uint8Array(digest)).slice(0, 22);
+}
+
+// 按前缀清空；KV 单次 list 最多 1000 键且最终一致，循环到列不出为止
+// shortcut: 最多 20 轮（约 2 万键），单用户场景远达不到
+async function deletePrefix(kv: KVNamespace, prefix: string): Promise<void> {
+  for (let round = 0; round < 20; round++) {
+    const page = await kv.list({ prefix, limit: 1000 });
+    if (!page.keys.length) return;
+    for (let i = 0; i < page.keys.length; i += 20) {
+      await Promise.all(page.keys.slice(i, i + 20).map((k) => kv.delete(k.name).catch(() => {})));
+    }
+  }
+}
+
+// 假密码登录：销毁全部条目、分享与其它会话（失败静默，不让调用方看出异常）
+async function wipeAll(kv: KVNamespace): Promise<void> {
+  await kv.delete(INDEX_KEY).catch(() => {});
+  for (const prefix of ["memo:", "share:", "session:", "rl:"]) await deletePrefix(kv, prefix).catch(() => {});
+}
+
 // ponytail: 单用户场景，索引读改写无锁；并发多端同时写可能丢更新，升级路径=Durable Object
 async function upsertIndex(kv: KVNamespace, meta: MemoMeta): Promise<void> {
   const idx = (await readIndex(kv)) ?? [];
@@ -171,11 +268,30 @@ async function removeFromIndex(kv: KVNamespace, id: string): Promise<void> {
 async function getIndexOrRebuild(kv: KVNamespace): Promise<MemoMeta[]> {
   const idx = await readIndex(kv);
   if (idx) return idx;
-  const listed = await kv.list({ prefix: "memo:" });
-  const ids = listed.keys.map((k) => k.name).filter((n) => n.endsWith("/meta")).map((n) => n.slice(5, -5));
-  const metas = (await Promise.all(ids.map((id) => readMeta(kv, id)))).filter((m): m is MemoMeta => !!m);
+  const names = await listKeys(kv, "memo:");
+  const ids = names.filter((n) => n.endsWith("/meta")).map((n) => n.slice(5, -5));
+  const metas: MemoMeta[] = [];
+  // 分批读，避免一次几百个并发子请求超限
+  for (let i = 0; i < ids.length; i += 20) {
+    const batch = await Promise.all(ids.slice(i, i + 20).map((id) => readMeta(kv, id)));
+    metas.push(...batch.filter((m): m is MemoMeta => !!m));
+  }
   await writeIndex(kv, metas);
   return metas;
+}
+
+// 懒清理超过回收站期限的条目；返回是否需要回写索引
+async function purgeExpired(kv: KVNamespace, idx: MemoMeta[]): Promise<MemoMeta[]> {
+  const now = Date.now();
+  const kept: MemoMeta[] = [];
+  for (const m of idx) {
+    if (m.deletedAt && now - new Date(m.deletedAt).getTime() > TRASH_TTL_MS) {
+      await deleteMemoKeys(kv, m);
+      continue;
+    }
+    kept.push(m);
+  }
+  return kept;
 }
 
 async function deleteShareKeys(kv: KVNamespace, token: string): Promise<void> {
@@ -203,7 +319,9 @@ async function saveMemo(
     return { meta: old, conflict: true };
   }
   const now = new Date().toISOString();
-  const hidden = (body.hidden as boolean) ?? old?.hidden ?? false;
+  const bool = (v: unknown, fallback: boolean | undefined): boolean =>
+    typeof v === "boolean" ? v : (fallback ?? false);
+  const hidden = bool(body.hidden, old?.hidden);
   const aesKey = hidden ? keys.hidden : keys.normal;
   const tags = Array.isArray(body.tags) ? (body.tags as unknown[]).filter((t) => typeof t === "string") : old?.tags ?? [];
 
@@ -234,12 +352,12 @@ async function saveMemo(
 
   const meta: MemoMeta = {
     id,
-    title: (body.title as string) ?? old?.title ?? "",
-    category: (body.category as string) ?? old?.category ?? "",
+    title: typeof body.title === "string" ? body.title : (old?.title ?? ""),
+    category: typeof body.category === "string" ? body.category : (old?.category ?? ""),
     tags,
     hidden,
-    pinned: (body.pinned as boolean) ?? old?.pinned ?? false,
-    favorite: (body.favorite as boolean) ?? old?.favorite ?? false,
+    pinned: bool(body.pinned, old?.pinned),
+    favorite: bool(body.favorite, old?.favorite),
     createdAt: old?.createdAt ?? now,
     updatedAt: now,
     chunks: 0,
@@ -315,15 +433,7 @@ async function readMemo(kv: KVNamespace, id: string, keys: Keys): Promise<Record
 
 async function listMemos(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> {
   const idx = await getIndexOrRebuild(kv);
-  const now = Date.now();
-  const kept: MemoMeta[] = [];
-  for (const m of idx) {
-    if (m.deletedAt && now - new Date(m.deletedAt).getTime() > TRASH_TTL_MS) {
-      await deleteMemoKeys(kv, m); // 懒清理过期回收站
-      continue;
-    }
-    kept.push(m);
-  }
+  const kept = await purgeExpired(kv, idx);
   if (kept.length !== idx.length) await writeIndex(kv, kept);
   const shown = kept.filter((m) => !m.deletedAt && m.hidden === hidden);
   shown.sort(
@@ -333,24 +443,42 @@ async function listMemos(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> 
 }
 
 async function listTrash(kv: KVNamespace, hidden: boolean): Promise<MemoMeta[]> {
-  const idx = (await readIndex(kv)) ?? [];
-  return idx
+  const idx = await getIndexOrRebuild(kv);
+  const kept = await purgeExpired(kv, idx);
+  if (kept.length !== idx.length) await writeIndex(kv, kept);
+  return kept
     .filter((m) => m.deletedAt && m.hidden === hidden)
     .sort((a, b) => (b.deletedAt as string).localeCompare(a.deletedAt as string));
 }
 
 function renderUi(env: Env, hidden: boolean): Response {
-  const inject = hidden
-    ? `const HIDDEN=true;const HIDDEN_PATH=${JSON.stringify(env.HIDDEN_PATH)};`
-    : "const HIDDEN=false;const HIDDEN_PATH='';";
+  // 注入内联 script：转义 < 防止 HIDDEN_PATH 里的 </script> 逃逸
+  const path = JSON.stringify(env.HIDDEN_PATH ?? "").replace(/</g, "\\u003c");
+  const inject = hidden ? `const HIDDEN=true;const HIDDEN_PATH=${path};` : "const HIDDEN=false;const HIDDEN_PATH='';";
   return htmlResponse(UI_HTML.replace("/*__MODE__*/", inject));
 }
 
-async function checkAuth(request: Request, kv: KVNamespace): Promise<string | null> {
+type Wait = { waitUntil(p: Promise<unknown>): void };
+
+// 校验会话；顺手记录 lastSeen（超过 5 分钟才写一次，避免每个请求都写 KV）
+async function checkAuth(request: Request, kv: KVNamespace, ctx?: Wait): Promise<string | null> {
   const auth = request.headers.get("Authorization");
   if (auth && auth.startsWith("Bearer ")) {
-    const s = await kv.get(sessionKey(auth.slice(7)), "json") as { expiresAt?: string } | null;
-    if (s && new Date(s.expiresAt as string).getTime() > Date.now()) return auth.slice(7);
+    const token = auth.slice(7);
+    const s = (await kv.get(sessionKey(token), "json")) as Session | null;
+    if (s && new Date(s.expiresAt).getTime() > Date.now()) {
+      const now = Date.now();
+      if (!s.lastSeen || now - new Date(s.lastSeen).getTime() > 5 * 60 * 1000) {
+        const p = kv
+          .put(sessionKey(token), JSON.stringify({ ...s, lastSeen: new Date(now).toISOString() }), {
+            expirationTtl: Math.floor(SESSION_TTL_MS / 1000),
+          })
+          .catch(() => {});
+        if (ctx) ctx.waitUntil(p);
+        else await p;
+      }
+      return token;
+    }
   }
   return null;
 }
@@ -364,9 +492,12 @@ function webdavHeaders(env: Env): Record<string, string> {
 }
 
 const BACKUP_FILE = "memo-v2-latest.json";
+const BACKUP_FILE_HIDDEN = "memo-v2-hidden.json";
+const backupFile = (hidden: boolean) => (hidden ? BACKUP_FILE_HIDDEN : BACKUP_FILE);
+const BACKUP_MAX_BYTES = 30 << 20; // 整份备份在内存里要 JSON.stringify 一次，留足余量
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: Wait): Promise<Response> {
     const kv = env.MEMO_KV;
     const url = new URL(request.url);
     const path = url.pathname;
@@ -380,7 +511,7 @@ export default {
     // 自托管 Markdown 依赖：不请求第三方 CDN
     if (path === "/vendor/marked.js" || path === "/vendor/purify.js") {
       return new Response(path.endsWith("marked.js") ? MARKED_JS : PURIFY_JS, {
-        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=2592000" },
+        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=86400" },
       });
     }
     const sharePath = path.match(/^\/s\/([^/]+)$/);
@@ -391,22 +522,33 @@ export default {
     if (!path.startsWith("/api/")) return json({ error: "Not Found" }, 404);
 
     // 登录（免鉴权）；同 IP 5 分钟内最多 10 次失败尝试
-    if (path === "/api/login" && request.method === "POST") {
+    if (path === "/api/login") {
+      if (request.method !== "POST") return json({ error: "Method Not Allowed" }, 405);
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       const rlKey = "rl:" + ip;
       const attempts = Number((await kv.get(rlKey)) ?? 0);
       if (attempts >= 10) return json({ error: "尝试过多，请 5 分钟后再试" }, 429);
       const body = await request.json<{ user?: string; password?: string }>().catch(() => null);
-      if (!body || !safeEqual(body.user, env.AUTH_USER) || !safeEqual(body.password, env.AUTH_PASSWORD)) {
+      // 两个比较都做常量时间；假密码（MEMO_SALT）命中同样算登录成功，但先销毁全部数据
+      const hasDecoy = !!env.MEMO_SALT && env.MEMO_SALT !== env.AUTH_PASSWORD;
+      const userOk = !!body && safeEqual(body.user, env.AUTH_USER);
+      const realPw = !!body && safeEqual(body.password, env.AUTH_PASSWORD);
+      const decoyPw = !!body && hasDecoy && safeEqual(body.password, env.MEMO_SALT);
+      if (!userOk || !(realPw || decoyPw)) {
         await kv.put(rlKey, String(attempts + 1), { expirationTtl: 300 });
         return json({ error: "账号或密码错误" }, 401);
       }
       await kv.delete(rlKey);
+      // 假密码：清空条目、分享与其它会话，再发新 token —— 表现与首次登录一致
+      if (decoyPw) await wipeAll(kv);
       const token = crypto.randomUUID() + crypto.randomUUID();
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-      await kv.put(sessionKey(token), JSON.stringify({ expiresAt }), {
-        expirationTtl: Math.floor(SESSION_TTL_MS / 1000),
-      });
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+      await kv.put(
+        sessionKey(token),
+        JSON.stringify({ expiresAt, lastSeen: now.toISOString(), fp: await sessionFp(request) }),
+        { expirationTtl: Math.floor(SESSION_TTL_MS / 1000) },
+      );
       return json({ token, expiresAt });
     }
 
@@ -420,7 +562,9 @@ export default {
     // 分享只读接口（免登录）
     const shareGet = path.match(/^\/api\/share\/([^/]+)$/);
     if (shareGet && request.method === "GET") {
-      const token = decodeURIComponent(shareGet[1]);
+      const token = shareGet[1];
+      // token 由 randomUUID 生成，只含 hex 与 '-'：不做 URL 解码，非法格式直接 404
+      if (!UUID_RE.test(token)) return json({ error: "Not Found" }, 404);
       const sm = (await kv.get(shareMetaKey(token), "json")) as
         | ({ expiresAt: string; chunks: number } & MemoMeta)
         | null;
@@ -441,7 +585,11 @@ export default {
     }
 
     // 其余接口需登录
-    if (!(await checkAuth(request, kv))) return json({ error: "未登录" }, 401);
+    if (!(await checkAuth(request, kv, ctx))) return json({ error: "未登录" }, 401);
+
+    // 当前登录点数（页面顶部横条用）
+    if (path === "/api/sessions" && request.method === "GET") return json({ count: await countSessions(kv) });
+
     const keys = { normal: await getAesKey(env.MEMO_KEY), hidden: await getHiddenKey(env.HIDDEN_PASSWORD) };
 
     if (path === "/api/memos") {
@@ -453,6 +601,8 @@ export default {
       if (request.method === "POST") {
         const body = await request.json<Record<string, unknown>>().catch(() => null);
         if (!body || typeof body.content !== "string") return json({ error: "content 必填" }, 400);
+        const bad = checkBody(body);
+        if (bad) return json({ error: bad }, 400);
         if (body.hidden === true && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
         const id = crypto.randomUUID();
         const { meta } = await saveMemo(kv, id, body, keys);
@@ -467,48 +617,71 @@ export default {
       return json(await listTrash(kv, hidden));
     }
 
+    // 备份：按分类分文件，隐藏分类的备份同样要过隐藏门槛（普通登录导不出隐藏条目）
     if (path === "/api/backup" && request.method === "POST") {
+      const hidden = url.searchParams.get("hidden") === "1";
+      if (hidden && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
       if (!env.WEBDAV_URL) return json({ error: "未配置 WEBDAV_URL" }, 400);
       const idx = (await readIndex(kv)) ?? [];
-      const memos = [];
-      for (const m of idx.filter((x) => !x.deletedAt)) {
+      const memos: Array<Record<string, unknown>> = [];
+      let size = 0;
+      for (const m of idx.filter((x) => !x.deletedAt && x.hidden === hidden)) {
         const bytes = await assembleBytes(kv, `memo:${m.id}`, m.chunks);
-        memos.push({ ...m, data: b64(bytes) });
+        const data = b64(bytes);
+        size += data.length;
+        // ponytail: 单个备份文件不超过 60 MiB（Worker 内存 128 MB）；超了要求先清理大文档
+        if (size > BACKUP_MAX_BYTES) return json({ error: "备份过大，请先删除超大文档" }, 413);
+        memos.push({ ...m, data });
       }
-      const dump = JSON.stringify({ exportedAt: new Date().toISOString(), memos });
-      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + BACKUP_FILE, {
+      const file = backupFile(hidden);
+      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + file, {
         method: "PUT",
         headers: { ...webdavHeaders(env), "Content-Type": "application/json" },
-        body: dump,
+        body: JSON.stringify({ exportedAt: new Date().toISOString(), memos }),
       });
       if (!res.ok) return json({ error: "WebDAV PUT 失败: " + res.status }, 502);
-      return json({ ok: true, count: memos.length, file: BACKUP_FILE });
+      return json({ ok: true, count: memos.length, file });
     }
 
     if (path === "/api/restore-backup" && request.method === "POST") {
+      const hidden = url.searchParams.get("hidden") === "1";
+      if (hidden && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
       if (!env.WEBDAV_URL) return json({ error: "未配置 WEBDAV_URL" }, 400);
-      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + BACKUP_FILE, {
+      const res = await fetch(env.WEBDAV_URL.replace(/\/$/, "") + "/" + backupFile(hidden), {
         headers: webdavHeaders(env),
       });
       if (!res.ok) return json({ error: "读取备份失败: " + res.status }, 502);
-      const dump = (await res.json()) as { memos: Array<Record<string, unknown>> };
+      const dump = (await res.json().catch(() => null)) as { memos?: unknown } | null;
+      if (!dump || !Array.isArray(dump.memos)) return json({ error: "备份文件格式不对" }, 400);
+      if (dump.memos.length > MAX_IMPORT_ITEMS)
+        return json({ error: `备份条目过多（上限 ${MAX_IMPORT_ITEMS}）` }, 413);
       let imported = 0;
-      for (const entry of dump.memos ?? []) {
+      for (const raw of dump.memos) {
+        const entry = raw as Record<string, unknown>;
+        if (!entry || typeof entry.data !== "string" || entry.data.length > MAX_IMPORT_BYTES) continue;
+        let bytes: Uint8Array;
+        try {
+          bytes = unb64(entry.data);
+        } catch {
+          continue; // 非法 base64：跳过这一条，不让整个恢复失败
+        }
         const id = crypto.randomUUID();
-        const bytes = unb64(entry.data as string);
         const chunks = await writeChunks(kv, `memo:${id}`, bytes, 0);
+        const now = new Date().toISOString();
         const meta: MemoMeta = {
           id,
-          title: (entry.title as string) ?? "",
-          category: (entry.category as string) ?? "",
-          tags: Array.isArray(entry.tags) ? (entry.tags as string[]) : [],
-          hidden: !!entry.hidden,
-          pinned: !!entry.pinned,
-          favorite: !!entry.favorite,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          enc: entry.enc as Enc | undefined,
-          iv: entry.iv as string | undefined,
+          title: typeof entry.title === "string" ? entry.title.slice(0, LIMITS.title) : "",
+          category: typeof entry.category === "string" ? entry.category.slice(0, LIMITS.category) : "",
+          tags: Array.isArray(entry.tags)
+            ? (entry.tags as unknown[]).filter((t): t is string => typeof t === "string").slice(0, LIMITS.tags)
+            : [],
+          hidden, // 导入当前分类，不信任文件里的 hidden
+          pinned: entry.pinned === true,
+          favorite: entry.favorite === true,
+          createdAt: now,
+          updatedAt: now,
+          enc: entry.enc === "e2e" || entry.enc === "server" ? entry.enc : undefined,
+          iv: typeof entry.iv === "string" ? entry.iv : undefined,
           chunks,
         };
         await kv.put(metaKey(id), JSON.stringify(meta));
@@ -520,7 +693,8 @@ export default {
 
     const m = path.match(/^\/api\/memos\/([^/]+)(?:\/(permanent|restore|restore-prev|share))?$/);
     if (m) {
-      const id = decodeURIComponent(m[1]);
+      // id 是 randomUUID：不做 URL 解码，非法格式直接 404（也避开 URIError 与 KV 键污染）
+      const id = m[1];
       if (!UUID_RE.test(id)) return json({ error: "Not Found" }, 404);
       const sub = m[2];
 
@@ -538,6 +712,8 @@ export default {
           if (!old) return json({ error: "Not Found" }, 404);
           const body = await request.json<Record<string, unknown>>().catch(() => null);
           if (!body) return json({ error: "bad json" }, 400);
+          const bad = checkBody(body);
+          if (bad) return json({ error: bad }, 400);
           // 把条目挪进隐藏分类同样需要隐藏门槛（反向：从隐藏挪出已由上面的 existing 拦住）
           if (body.hidden === true && hiddenDenied(request, env)) return json({ error: "隐藏分类密码错误" }, 403);
           const { meta, conflict } = await saveMemo(kv, id, body, keys);
@@ -548,6 +724,7 @@ export default {
           const old = await readMeta(kv, id);
           if (!old) return json({ error: "Not Found" }, 404);
           old.deletedAt = new Date().toISOString();
+          old.updatedAt = old.deletedAt; // 让并发 PUT 的乐观锁能发现已被删除
           await kv.put(metaKey(id), JSON.stringify(old));
           await upsertIndex(kv, old);
           return json({ ok: true });

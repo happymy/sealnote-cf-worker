@@ -30,6 +30,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | `MEMO_KEY` | 服务端加密旧格式用密钥（base64url 32B；E2E 后新数据不再依赖它） | secret/.env |
 | `HIDDEN_PATH` | 隐藏分类入口路径段 | secret/.env |
 | `HIDDEN_PASSWORD` | 隐藏分类密码（进入门槛 + 隐藏条目客户端加密密钥来源） | secret/.env |
+| `MEMO_SALT` | **假密码**（变量名伪装成加密盐）：用它登录会清空全部条目/分享/会话后照常发 token，等同首次登录；须与 `AUTH_PASSWORD` 不同 | secret/.env |
 | `WEBDAV_URL/USER/PASS` | WebDAV 备份（可选，留空则备份功能 400） | secret/.env |
 
 改线上值：编辑 `.env` → `node scripts/setup.mjs`（推送 secret）→ `npm run deploy`。
@@ -43,7 +44,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | `memo:{id}/{n}` | 内容分片，每片 ≤ **1 MiB**（E2E 时为密文字节流） |
 | `memo:{id}/prev` + `memo:{id}/prevmeta` | 上一版快照（单版；>20 MiB 跳过） |
 | `share:{token}/meta` + `share:{token}/{n}` | 分享快照（密文原样复制，免登录读取，带过期时间） |
-| `session:{token}` | 登录会话（30 天，expirationTtl 自动清理） |
+| `session:{token}` | 登录会话（30 天 TTL，滑动续期；`lastSeen` 节流更新、`fp`=IP+UA 指纹，用于登录点计数去重） |
 
 - Worker 内存约 128 MiB，读写整篇重组 → **单篇建议 ≤ 100 MB**（中文 ≈ 3000 多万字）。
 - 免费档每次调用 1000 次 KV 操作：单次写入最多约 1000 片 ≈ 1 GiB。
@@ -59,6 +60,8 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 ### 功能清单
 
 - **登录鉴权**：单用户；`POST /api/login` → token；session 存 KV 30 天；未登录 401。**注销按钮**（删服务端 session）+ **会话只存页面内存**（token/派生密钥不落任何存储：刷新、Ctrl+Shift+T 恢复标签页、重开浏览器、关标签页都要重新登录）。
+- **多端登录提示**：允许多点同时登录；UI 顶部横条常驻显示 `GET /api/sessions` 的登录点数（按 `IP+UA` 指纹去重、只算 10 分钟内活跃，1 个绿色、多个红色，不可关闭，30s / 切回页面刷新）。刷新产生的旧会话不会顶高数字，关页后 10 分钟自然掉出。
+- **假密码**：`MEMO_SALT`（变量名伪装成加密盐）命中即 `wipeAll` 清空 `index:memos`/`memo:`/`share:`/`session:`/`rl:` 前缀，再照常发 token → 使用者看到一个干净的空库。不提示、不回滚；仅 WebDAV 备份可救。
 - **分类与隐藏分类**：meta.category 自定义文本 + 列表过滤；隐藏条目只能从 `/<HIDDEN_PATH>` 进入，且需 `HIDDEN_PASSWORD`（API 头 `X-Memo-Path` + `X-Hidden-Password`，错则 403）；隐藏模式 UI 弹密码卡。**门槛覆盖隐藏条目的全部操作**：列表、读、改、删、恢复、彻底删除、版本回滚、分享，以及回收站（`/api/trash?hidden=1`）；反向也拦——把普通条目 `PUT` 成 `hidden:true` 同样要隐藏头，防止普通登录越界。
 - **Markdown**：正文支持 MD；「预览 MD」客户端渲染（marked + DOMPurify，**由 Worker 自托管 `/vendor/*`**，无第三方 CDN；加载失败退化为纯文本）；分享页同样渲染。
 - **分享（单次密钥）**：编辑器内分享按钮（可选天数，默认 7）→ 客户端生成**随机一次性密钥**重新加密当前内容上传为快照（服务端只见这份密文）；免登录只读页 `/s/{token}`；链接带 `#k=<一次性密钥>` fragment——**泄露也只解这一条，不暴露仓库主密钥**；密钥只存当前页面内存，刷新后重新生成；可撤销；过期自动失效（410）。非 e2e 旧格式仍走服务端复制+解密。
@@ -67,8 +70,8 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 - **置顶/收藏/标签**：pinned/favorite/tags 字段；列表置顶排序 + 📌⭐ 标记；标签逗号分隔输入，参与搜索。
 - **搜索**：标题/分类/标签即时过滤（客户端）。正文全文检索受 E2E 限制（服务端看不到明文）——未做。
 - **导出/导入**：全量导出 JSON（客户端解密后导出明文）；导入 JSON 追加（重新 E2E 加密）。
-- **WebDAV 备份**：`POST /api/backup` 推送 `memo-v2-latest.json`；`POST /api/restore-backup` 拉回追加导入。需配置 WEBDAV_*。
-- **PWA**：manifest + service worker（应用壳缓存，API 不缓存），可安装到主屏。
+- **WebDAV 备份**：`POST /api/backup` 推送 `memo-v2-latest.json`（普通）/ `memo-v2-hidden.json`（隐藏，需隐藏头）；`POST /api/restore-backup` 拉回追加导入（导入到当前分类，不信任文件里的 hidden）。需配置 WEBDAV_*，单文件上限 60 MiB。
+- **PWA**：manifest + service worker。SW 只缓存应用外壳（`/`、`/icon.svg`、`/manifest.webmanifest`、`/vendor/*`），API、分享页与隐藏分类入口一律走网络——避免缓存膨胀与串页。
 - **自动保存**：编辑停顿 2s 自动 PUT；带 baseUpdatedAt 乐观锁，冲突 409 提示刷新。
 
 ### API
@@ -77,6 +80,7 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 |---|---|---|---|
 | POST | `/api/login` | 免 | `{user,password}` → `{token,expiresAt}`；**限流：同 IP 5 分钟内 10 次失败后 429**（成功清零） |
 | POST | `/api/logout` | Bearer | 删 session |
+| GET | `/api/sessions` | Bearer | 未过期登录点数 `{count}`（顶部横条用） |
 | GET | `/api/memos` | ✅ | 列表（隐藏模式需 X-Memo-Path + X-Hidden-Password） |
 | POST | `/api/memos` | ✅ | 新建 `{title?,content,category?,tags?,hidden?,pinned?,favorite?,enc?}` |
 | GET/PUT/DELETE | `/api/memos/:id` | ✅ | 读 / 整体更新（baseUpdatedAt 乐观锁，409 冲突）/ 软删除进回收站；隐藏条目需隐藏头 |
@@ -87,18 +91,25 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 | POST | `/api/memos/:id/share` | ✅ | 创建分享 `{ttlDays?}` → `{token,expiresAt,path}`；已有未过期则复用 |
 | DELETE | `/api/memos/:id/share` | ✅ | 撤销分享 |
 | GET | `/api/share/:token` | 免 | 只读内容（E2E 返回密文，客户端用 #k 解密） |
-| POST | `/api/backup` | ✅ | 推送 WebDAV |
-| POST | `/api/restore-backup` | ✅ | 从 WebDAV 恢复（追加） |
+| POST | `/api/backup` | ✅ | 推送 WebDAV（`?hidden=1` 需隐藏头，分文件） |
+| POST | `/api/restore-backup` | ✅ | 从 WebDAV 恢复（追加；`?hidden=1` 同上） |
+
+写入边界：正文 20 MiB、标题 300 字、分类 64 字、标签 20 个×40 字；`hidden`/`pinned`/`favorite` 必须布尔，否则 400（防 `index:memos` 被撑爆）。
 
 页面：`/` 主应用；`/<HIDDEN_PATH>` 隐藏模式；`/s/{token}` 分享只读页；`/manifest.webmanifest`、`/sw.js`、`/icon.svg` PWA。
 
-### 安全基线（2026-12-11 审计）
+### 安全基线（2026-12-12 全面审计）
 
-- HTML 响应带 `Content-Security-Policy`（脚本仅 self + Cloudflare Insights，**无第三方 CDN**；connect-src 仅 Insights）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、API 响应 `Cache-Control: no-store`。
-- 密码/隐藏密码比较为常量时间（防时序侧信道）。
+- HTML 响应带 `Content-Security-Policy`（脚本仅 self + Cloudflare Insights，**无第三方 CDN**；`img-src` 仅 self/data，禁外链图片防渲染时向第三方发请求；`base-uri`/`form-action` 锁 self；connect-src 仅 Insights）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy`（关定位/摄像头/麦克风等）、`Cross-Origin-Opener-Policy`/`Cross-Origin-Resource-Policy: same-origin`、页面与 API 均 `Cache-Control: no-store`。
+- 密码/隐藏密码/隐藏路径比较为常量时间（防时序侧信道）。
 - 登录限流（见上）；session token 为双 UUID（≈244 bit 熵）。
+- 类型与长度校验（`LIMITS`）：标题/分类/标签/正文超限或 `hidden`/`pinned`/`favorite` 非布尔一律 400，避免 `"true"` 之类的值把条目写进"两个列表都查不到"的状态，也避免索引撑爆。
+- id 与分享 token 一律先过 UUID 正则再拼 KV 键，且不做 URL 解码（避开 `URIError` 与键污染）。
+- 备份/恢复按分类分文件，隐藏分类那份需隐藏门槛——普通登录无法导出或写入隐藏条目。
+- 恢复备份限制 500 条 / 单条 28 MiB（base64），`data` 非字符串或 base64 非法时跳过该条而不是整体失败。
 - URL fragment（#k 密钥）不进 HTTP 请求 → 服务端/Cloudflare 日志不见密钥；浏览器 Referer 默认不带 fragment。
-- 渲染路径：列表/toast 用 textContent；Markdown 经 marked + DOMPurify（自托管，加载失败只渲染纯文本——无未消毒 HTML 缺口）。
+- 渲染路径：列表/toast 用 textContent；Markdown 经 marked + DOMPurify（自托管，加载失败只渲染纯文本——无未消毒 HTML 缺口）；注入的 `HIDDEN_PATH` 转义 `<` 防 `</script>` 逃逸。
+- 回收站过期清理在列表与回收站两个入口都会执行。
 
 ### 部署步骤
 
@@ -106,11 +117,13 @@ Workers KV（绑定 MEMO_KV：索引键 + meta + 内容分片 + session + share�
 npm install
 node scripts/setup.mjs   # 生成/补全 .env 机密变量并推送线上 secret
 npm run dev              # 本地开发（读 .env）
+npm run check            # API 安全边界回归（34 项）
+npm run e2e              # UI 回归（真实 Chromium，24 项）
 npm run deploy           # 部署
 ```
 
 - KV 命名空间 `MEMO`（id `7598867d41e64e0493d7ebcfb1659256`）。
-- 已部署（2026-12-11）：自定义域名见 `wrangler.jsonc` routes（按项目规则不写入本文档）；workers.dev 本机直连被 DNS 污染。
+- 已部署：自定义域名见 `wrangler.jsonc` routes（按项目规则不写入本文档）；workers.dev 本机直连被 DNS 污染。
 
 ## 2. 参考的开源项目（2026-12-11 社区调研）
 
